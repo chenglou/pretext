@@ -6,11 +6,12 @@
     "module": "nodenext",
     "moduleResolution": "nodenext",
     "allowImportingTsExtensions": false,
-    "types": [],
+    "types": ["@cristianoc/tscert/paper"],
     "rootDir": "./src",
     "outDir": "./dist",
     "declaration": true,
-    "declarationMap": true
+    "declarationMap": true,
+    "removeComments": true
   },
   "include": ["src/**/*.ts"],
   "exclude": ["src/layout.test.ts", "src/test-data.ts"]

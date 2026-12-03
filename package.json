@@ -49,7 +49,7 @@
     "!src/test-data.ts"
   ],
   "scripts": {
-    "build:package": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build:package": "rm -rf dist && tsc -p tsconfig.build.json && bun run scripts/strip-tscert-dts.ts",
     "check": "tsc && tsc -p tsconfig.build.json --noEmit && oxlint --type-aware --deny-warnings src harness pages scripts && knip && bun run scripts/generate-engine-break-data.ts --check && bun run scripts/generate-webkit-generic-families.ts --check",
     "generate:engine-break-data": "bun run scripts/generate-engine-break-data.ts",
     "generate:webkit-generic-families": "bun run scripts/generate-webkit-generic-families.ts",
@@ -58,9 +58,11 @@
     "prepack": "bun run build:package",
     "site:build": "rm -rf site && bun run scripts/build-demo-site.ts",
     "start": "HOST=${HOST:-0.0.0.0}; PORT=3000; pids=$(lsof -tiTCP:$PORT -sTCP:LISTEN 2>/dev/null); if [ -n \"$pids\" ]; then echo \"Freeing port $PORT: terminating $pids\"; kill $pids 2>/dev/null || true; sleep 1; pids=$(lsof -tiTCP:$PORT -sTCP:LISTEN 2>/dev/null); if [ -n \"$pids\" ]; then echo \"Port $PORT still busy: killing $pids\"; kill -9 $pids 2>/dev/null || true; fi; fi; bun pages/*.html pages/demos/*.html pages/demos/*/index.html --host=$HOST:$PORT",
-    "start:windows": "bun pages/*.html pages/demos/*.html pages/demos/*/index.html --host=0.0.0.0:3000"
+    "start:windows": "bun pages/*.html pages/demos/*.html pages/demos/*/index.html --host=0.0.0.0:3000",
+    "verify": "tscert --paper --batch src/checked.ts src/graphemes.ts src/line-text.ts src/han-kerning.ts src/analysis.ts src/line-breaks.ts src/gecko-line-breaks.ts src/measurement.ts src/prepare.ts src/line-break.ts src/layout.ts src/rich-inline.ts --project tsconfig.build.json"
   },
   "devDependencies": {
+    "@cristianoc/tscert": "^1.1.0",
     "@types/bun": "latest",
     "knip": "^6.14.2",
     "marked": "^17.0.5",

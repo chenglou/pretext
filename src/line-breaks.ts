@@ -32,6 +32,7 @@
 //   locale for the user's first Chinese language (FontDescription.cpp:74-83, 107-113).
 //   Pretext resolves no bidi levels here and takes preparation's language as it is.
 
+import { checkOrThrowError, failError, failRange } from './checked.js'
 import {
   appleQuoteRemaps,
   blinkLinePairsPacked,
@@ -62,7 +63,7 @@ type BreakLanguage = 'root' | 'ja' | 'ko' | 'zh'
 
 // The primary language subtag, ASCII case-insensitively, up to `-`, `_` or the
 // end. No allocation: preparation calls this once per text.
-export function getBreakLanguage(tag: string | null): BreakLanguage {
+export function getBreakLanguage(tag: string | null): Effects<{}, BreakLanguage> {
   if (tag === null || tag.length < 2) return 'root'
   if (tag.length > 2 && tag.charCodeAt(2) !== 0x2D && tag.charCodeAt(2) !== 0x5F) return 'root'
   const first = tag.charCodeAt(0) | 0x20
@@ -77,7 +78,9 @@ export function getBreakLanguage(tag: string | null): BreakLanguage {
 // bytes, each followed by a copy of earlier bytes (length - 4, then distance back), every count a
 // little-endian base-128 varint. Packing keeps the tables a page parses small; a page unpacks only
 // its engine's tables.
-export function unpackTable(packed: string): Uint8Array {
+/** @requires expectedLength === null || (safeInteger(expectedLength) && 0 <= expectedLength)
+ *  @ensures expectedLength === null || (safeInteger(expectedLength) && result.length === expectedLength) */
+function unpackTableWithLength(packed: string, expectedLength: number | null): Effects<{}, Uint8Array> {
   const input = atob(packed)
   let at = 0
   const varint = (): number => {
@@ -99,17 +102,30 @@ export function unpackTable(packed: string): Uint8Array {
     const length = varint() + 4
     const from = out - varint()
     // A copy that overlaps the bytes it writes repeats them, so it goes one byte at a time.
-    if (from + length <= out) bytes.copyWithin(out, from, from + length)
-    else for (let k = 0; k < length; k++) bytes[out + k] = bytes[from + k]!
+    if (from + length <= out) {
+      bytes.copyWithin(out, from, from + length)
+    } else {
+      if (!Number.isSafeInteger(from) || !Number.isSafeInteger(length) || from < 0 || length < 0 || length > bytes.length || from > bytes.length - length) {
+        out = -1
+        break
+      }
+      /** @invariant safeInteger(k) && safeInteger(from) && safeInteger(length) && 0 <= k && 0 <= from && from + length <= bytes.length */
+      for (let k = 0; k < length; k++) bytes[out + k] = bytes[from + k]!
+    }
     out += length
   }
-  if (out !== bytes.length) throw new Error('A packed table unpacked to the wrong length')
+  // domain guard (packed-table): upstream base64 packed-table length integrity check
+  if (out !== bytes.length || (expectedLength !== null && bytes.length !== expectedLength)) failError('A packed table unpacked to the wrong length')
   return bytes
+}
+
+export function unpackTable(packed: string): Effects<{}, Uint8Array> {
+  return unpackTableWithLength(packed, null)
 }
 
 // The little-endian base-128 varints a table in base64 holds. Tables of varints ship without
 // unpackTable's packing, which saves them nothing once the bundle is compressed.
-export function unpackVarints(base64: string): Int32Array {
+export function unpackVarints(base64: string): Effects<{}, Int32Array> {
   const input = atob(base64)
   const values = new Int32Array(input.length)
   let count = 0
@@ -128,13 +144,37 @@ export function unpackVarints(base64: string): Int32Array {
 // A code point's class in one of the generated maps, in two loads: `index` has, for every 256 code
 // points up to U+10FFFF, their block of `values`. Code points that share a class through a whole
 // block share one block.
-export type ClassTable = { readonly index: Uint16Array, readonly values: Uint8Array }
+/** @invariant this.index.length === 4352 */
+export type ClassTable = {
+  /** @stable */
+  readonly index: Uint16Array
+  readonly values: Uint8Array
+}
+
+/** @requires index.length === 4352 && safeInteger(c) && 0 <= c && c <= 0x10ffff */
+export function getClassFrom(index: Uint16Array, values: Uint8Array, c: number): Effects<{}, number> {
+  // domain guard (packed-table): unpacked two-stage trie block index into values[]
+  return values[(index[c >> 8]! << 8) | (c & 0xff)] ?? failRange('class table block index out of range')
+}
 
 // For c in U+0000..U+10FFFF, which is every code point a scan decodes from UTF-16: `index` has no
 // entry above that, where the engines' tries give their error value (unicode/ucptrie.h:615-620;
 // getLineBreakClass in src/gecko-line-breaks.ts gives ICU4X's itself).
-export function getClass(table: ClassTable, c: number): number {
-  return table.values[(table.index[c >> 8]! << 8) | (c & 0xff)]!
+/** @requires safeInteger(c) && 0 <= c && c <= 0x10ffff */
+export function getClass(table: ClassTable, c: number): Effects<{}, number> {
+  return getClassFrom(table.index, table.values, c)
+}
+
+// The code point at text[i], in a surrogate pair ending before `end`, or the code unit itself.
+/** @requires safeInteger(i) && 0 <= i && i < text.length && safeInteger(end) && end <= text.length
+ *  @ensures safeInteger(result) && 0 <= result && result <= 0x10ffff */
+export function readCodePoint(text: string, i: number, end: number): Effects<{}, number> {
+  const c = text.charCodeAt(i)
+  if (c >= 0xd800 && c <= 0xdbff && i + 1 < end) {
+    const next = text.charCodeAt(i + 1)
+    if (next >= 0xdc00 && next <= 0xdfff) return ((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000
+  }
+  return c
 }
 
 // The maps ship as one list of runs over U+0000..U+10FFFF, each run a length - 1 and a joint class:
@@ -142,43 +182,62 @@ export function getClass(table: ClassTable, c: number): number {
 // engines class alike are stored once. `remap` has one map's class for each joint class, and
 // `blocks` is how many blocks its table takes. Throws for a list that doesn't end at U+10FFFF, an
 // empty one included.
-export function unpackClassRuns(runs: Int32Array, remap: Uint8Array, blocks: number): ClassTable {
+export function unpackClassRuns(runs: Int32Array, remap: Uint8Array, blocks: number): Effects<{}, ClassTable> {
   const index = new Uint16Array(0x1100)
   const values = new Uint8Array(blocks << 8)
   // The block each class fills whole, once a run covers one.
-  const whole = new Int32Array(0x100).fill(-1)
+  const whole = new Int32Array(0x100)
+  whole.fill(-1)
   let count = 0
   let c = 0
   let end = 0
   let value = -1
+  /** @invariant safeInteger(r) && safeInteger(value) && safeInteger(c) && safeInteger(end) && 0 <= r && -1 <= value && value < whole.length && whole.length === 256 && 0 <= c && 0 <= end && end <= 1114112 && index.length === 4352 */
   for (let r = 0; r <= runs.length; r += 2) {
     // Runs of joint classes that are one class in this map make one run, [c, end), written once
     // the next run's class differs or no run is left.
-    const following = r < runs.length ? remap[runs[r + 1]!]! : -1
-    if (following !== value) {
-      while (c < end) {
-        const block = c >> 8
-        if ((c & 0xff) === 0 && end - c >= 0x100) {
-          if (whole[value]! < 0) {
-            whole[value] = count
-            values.fill(value, count << 8, ++count << 8)
+    let nextClass = -1
+    if (r < runs.length) {
+      // domain guard (packed-table): packed class-run pair length integrity check
+      if (r + 1 >= runs.length) failRange('packed class-run entry truncated')
+      const cls = runs[r + 1]!
+      // domain guard (packed-table): packed joint-class index bounds check against remap[]
+      if (cls < 0 || cls >= remap.length) failRange('packed joint-class index out of range')
+      nextClass = remap[cls]!
+    }
+    if (nextClass !== value) {
+      if (value >= 0) {
+        /** @invariant safeInteger(r) && safeInteger(value) && safeInteger(nextClass) && safeInteger(c) && safeInteger(end) && 0 <= r && r <= runs.length && 0 <= value && value < whole.length && -1 <= nextClass && nextClass < whole.length && whole.length === 256 && 0 <= c && 0 <= end && end <= 1114112 && index.length === 4352 */
+        while (c < end) {
+          const block = c >> 8
+          if ((c & 0xff) === 0 && end - c >= 0x100) {
+            if (whole[value]! < 0) {
+              whole[value] = count
+              values.fill(value, count << 8, ++count << 8)
+            }
+            const endBlock = end >> 8
+            index.fill(whole[value]!, block, endBlock)
+            c = endBlock * 256
+          } else {
+            // A block that several runs share is its own: the first of them starts it.
+            if ((c & 0xff) === 0) index[block] = count++
+            const nextBlockStart = (block + 1) * 256
+            const stop = end < nextBlockStart ? end : nextBlockStart
+            const shift = (index[block]! - block) << 8
+            values.fill(value, c + shift, stop + shift)
+            c = stop
           }
-          index.fill(whole[value]!, block, end >> 8)
-          c = end & ~0xff
-        } else {
-          // A block that several runs share is its own: the first of them starts it.
-          if ((c & 0xff) === 0) index[block] = count++
-          const stop = Math.min(end, (block + 1) << 8)
-          const shift = (index[block]! - block) << 8
-          values.fill(value, c + shift, stop + shift)
-          c = stop
         }
       }
-      value = following
+      value = nextClass
     }
-    if (r < runs.length) end += runs[r]! + 1
+    if (runs.length - r < 2) break
+    const runLen = runs[r]!
+    if (runLen < 0 || runLen > 0x110000 - 1 - end) { end = -1; break }
+    end += runLen + 1
   }
-  if (end !== 0x110000) throw new Error('The class runs don\'t cover U+0000..U+10FFFF')
+  // domain guard (packed-table): upstream class-run coverage check over U+0000..U+10FFFF
+  checkOrThrowError(end === 0x110000, 'The class runs don\'t cover U+0000..U+10FFFF')
   return { index, values }
 }
 
@@ -186,11 +245,11 @@ export function unpackClassRuns(runs: Int32Array, remap: Uint8Array, blocks: num
 let classRuns: Int32Array | null = null
 let classRemaps: Uint8Array | null = null
 
-export function unpackClasses(map: ClassMap): ClassTable {
+export function unpackClasses(map: ClassMap): Effects<{ "@state": "any" }, ClassTable> {
   const [row, blocks] = classMaps[map]
-  classRuns ??= unpackVarints(classRunsVarints)
+  const runs = classRuns ??= unpackVarints(classRunsVarints)
   classRemaps ??= unpackTable(classRemapsPacked)
-  return unpackClassRuns(classRuns, classRemaps.subarray(row * jointClassCount), blocks)
+  return unpackClassRuns(runs, classRemaps.subarray(row * jointClassCount), blocks)
 }
 
 // A regular expression built at its first use, for the ones most text never reaches. Where V8 or
@@ -206,15 +265,13 @@ export function lazyRegExp(source: string, flags: string): () => RegExp {
 // whether it was tested, and whether the code point has it. A scan tests a property the first time it
 // asks about a code point, so a page builds and runs only the tests its engine's scan makes. Code
 // points below U+10000 keep their bits in one table, the others in a map.
-const PROPERTY_TESTS = [
-  lazyRegExp(String.raw`^[\p{L}\p{N}]$`, 'u'),
-  lazyRegExp(String.raw`^\p{M}$`, 'u'),
-  lazyRegExp(String.raw`^\p{P}$`, 'u'),
-  lazyRegExp(String.raw`^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]$`, 'u'),
-  lazyRegExp(String.raw`^\p{Default_Ignorable_Code_Point}$`, 'u'),
-  lazyRegExp(String.raw`^\p{Emoji}$`, 'u'),
-  lazyRegExp(String.raw`^\p{sc=Hangul}$`, 'u'),
-]
+const letterOrNumberRe = lazyRegExp(String.raw`^[\p{L}\p{N}]$`, 'u')
+const markRe = lazyRegExp(String.raw`^\p{M}$`, 'u')
+const punctuationRe = lazyRegExp(String.raw`^\p{P}$`, 'u')
+const punctuationButDashOrConnectorRe = lazyRegExp(String.raw`^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]$`, 'u')
+const defaultIgnorableRe = lazyRegExp(String.raw`^\p{Default_Ignorable_Code_Point}$`, 'u')
+const emojiRe = lazyRegExp(String.raw`^\p{Emoji}$`, 'u')
+const hangulRe = lazyRegExp(String.raw`^\p{sc=Hangul}$`, 'u')
 export const LETTER_OR_NUMBER = 0
 export const MARK = 1
 export const PUNCTUATION = 2
@@ -225,13 +282,26 @@ export const HANGUL = 6
 let bmpProperties: Uint16Array | null = null
 const astralProperties = new Map<number, number>()
 
-export function hasProperty(cp: number, property: number): boolean {
+function testProperty(property: number, ch: string): Effects<{ "@state": "any" }, boolean> {
+  switch (property) {
+    case LETTER_OR_NUMBER: return letterOrNumberRe().test(ch)
+    case MARK: return markRe().test(ch)
+    case PUNCTUATION: return punctuationRe().test(ch)
+    case PUNCTUATION_BUT_DASH_OR_CONNECTOR: return punctuationButDashOrConnectorRe().test(ch)
+    case DEFAULT_IGNORABLE: return defaultIgnorableRe().test(ch)
+    case EMOJI: return emojiRe().test(ch)
+    case HANGUL: return hangulRe().test(ch)
+    default: return false
+  }
+}
+
+export function hasProperty(cp: number, property: number): Effects<{ "@state": "any" }, boolean> {
   const bmp = bmpProperties ??= new Uint16Array(0x10000)
   const has = 1 << (property * 2)
-  let bits = cp < 0x10000 ? bmp[cp]! : astralProperties.get(cp) ?? 0
+  let bits = Number.isSafeInteger(cp) && cp >= 0 && cp < bmp.length ? bmp[cp]! : astralProperties.get(cp) ?? 0
   if ((bits & has << 1) === 0) {
-    bits |= has << 1 | (PROPERTY_TESTS[property]!().test(String.fromCodePoint(cp)) ? has : 0)
-    if (cp < 0x10000) bmp[cp] = bits
+    bits |= has << 1 | (testProperty(property, String.fromCodePoint(cp)) ? has : 0)
+    if (cp >= 0 && cp < bmp.length) bmp[cp] = bits
     else astralProperties.set(cp, bits)
   }
   return (bits & has) !== 0
@@ -243,7 +313,7 @@ export function hasProperty(cp: number, property: number): boolean {
 // Viet and Ahom runs), so other text prepares without Intl.Segmenter.
 let wordSegmenter: Intl.Segmenter | null = null
 
-export function getWordSegmenter(): Intl.Segmenter {
+export function getWordSegmenter(): Effects<{ "@state": "any" }, Intl.Segmenter> {
   return wordSegmenter ??= new Intl.Segmenter(undefined, { granularity: 'word' })
 }
 
@@ -267,7 +337,8 @@ export type BreakRules = {
   rowWidth: number
   rows: Uint16Array
   lookAheadResultsSize: number
-  classes: ClassTable
+  /** @stable */
+  readonly classes: ClassTable
 }
 
 // A state table ships as its rows' differences from rows it repeats. The rows start as zeros or
@@ -275,46 +346,63 @@ export type BreakRules = {
 // starts: the rows skipped since the last such row, how many rows back the row it copies is, or 0
 // for none, how many cells differ after that, and for each the cells skipped since the last one
 // and its value.
-export function unpackStateRows(width: number, states: number, base: Uint16Array | null, differences: Int32Array): Uint16Array {
+export function unpackStateRows(width: number, states: number, base: Uint16Array | null, differences: Int32Array): Effects<{}, Uint16Array> {
   const rows = new Uint16Array(states * width)
   if (base !== null) rows.set(base)
+  /** @invariant safeInteger(i) && 0 <= i */
   for (let i = 0, row = -width; i < differences.length;) {
-    row += (differences[i++]! + 1) * width
-    const back = differences[i++]! * width
+    // domain guard (packed-table): packed state-row diff header triple integrity check
+    if (differences.length - i < 3) failRange('packed state-row header truncated')
+    row += (differences[i]! + 1) * width
+    const back = differences[i + 1]! * width
+    const count = differences[i + 2]!
+    i += 3
     if (back > 0) rows.copyWithin(row, row - back, row - back + width)
     let at = row - 1
-    for (let n = differences[i++]!; n > 0; n--) {
-      at += 1 + differences[i++]!
-      rows[at] = differences[i++]!
+    /** @invariant safeInteger(i) && 0 <= i */
+    for (let n = count; n > 0; n--) {
+      // domain guard (packed-table): packed state-row diff cell pair integrity check
+      if (differences.length - i < 2) failRange('packed state-row cell entry truncated')
+      at += 1 + differences[i]!
+      rows[at] = differences[i + 1]!
+      i += 2
     }
   }
   return rows
 }
 
 // A table's rows. The rows of the table they start from are unpacked for it and not kept.
-function unpackTableRows(table: RuleTable): Uint16Array {
+function unpackTableRows(table: RuleTable): Effects<{}, Uint16Array> {
   const [catCount, , , states, base, differences] = ruleTables[table]
   return unpackStateRows(catCount + 3, states, base === null ? null : unpackTableRows(base), unpackVarints(differences))
 }
 
-const breakRules: Partial<Record<RuleTable, BreakRules>> = {}
+const breakRules = new Map<RuleTable, BreakRules>()
 
 // A line or character table's rules, unpacked the first time a scan asks for them.
-export function getBreakRules(table: RuleTable): BreakRules {
-  let rules = breakRules[table]
-  if (rules === undefined) {
+/** @ensures result.classes.index.length === 4352 */
+export function getBreakRules(table: RuleTable): Effects<{ "@state": "any" }, BreakRules> {
+  let rules = breakRules.get(table)
+  if (rules === undefined || rules.classes.index.length !== 0x1100) {
     const [catCount, dictCategoriesStart, lookAheadResultsSize] = ruleTables[table]
-    rules = breakRules[table] = {
+    const classes = unpackClasses(table)
+    rules = {
       catCount, dictCategoriesStart, rowWidth: catCount + 3, rows: unpackTableRows(table), lookAheadResultsSize,
-      classes: unpackClasses(table),
+      classes,
     }
+    breakRules.set(table, rules)
   }
   return rules
 }
 
 // Apple's quotation remap for a locale: code points the line rules read as another category
 // (apple-rbbi.cpp:1061-1084).
-type CategoryOverrides = { readonly chars: readonly number[], readonly categories: readonly number[] }
+type CategoryOverrides = {
+  /** @stable */
+  readonly chars: readonly number[]
+  /** @stable */
+  readonly categories: readonly number[]
+}
 const NO_OVERRIDES: CategoryOverrides = { chars: [], categories: [] }
 
 // ICU's handleNext() (rbbi.cpp:779-952) from each boundary to the next over the whole text:
@@ -325,30 +413,39 @@ const NO_OVERRIDES: CategoryOverrides = { chars: [], categories: [] }
 // utext_next32() over UTF-16 (utext.cpp:272-308), with unpaired surrogates as code points. ICU
 // allocates the look-ahead slots uninitialized (rbbi.cpp:122-129) and never resets them between
 // calls, since the rules read a slot only after setting it; here they start at -1 for each text.
-export function markRuleBoundaries(r: BreakRules, text: string, flags: Uint8Array, overrides: CategoryOverrides = NO_OVERRIDES): void {
+/** @requires r.classes.index.length === 4352 */
+export function markRuleBoundaries(r: BreakRules, text: string, flags: Uint8Array, overrides: CategoryOverrides = NO_OVERRIDES): Effects<{ "flags[*]": "grow"; "flags[#]": "any"; "@state": "any" }, void> {
+  markRuleBoundariesWith(r, r.classes.index, r.classes.values, text, flags, overrides)
+}
+
+/** @requires classIndex.length === 4352 */
+function markRuleBoundariesWith(r: BreakRules, classIndex: Uint16Array, classValues: Uint8Array, text: string, flags: Uint8Array, overrides: CategoryOverrides): Effects<{ "flags[*]": "grow"; "flags[#]": "any"; "@state": "any" }, void> {
   const rows = r.rows
   const width = r.rowWidth
   const dictionaryStart = r.dictCategoriesStart
   const length = text.length
   const matches = new Int32Array(r.lookAheadResultsSize).fill(-1)
   const overrideChars = overrides.chars
-  const overrideCount = overrideChars.length
+  const overrideCategories = overrides.categories
+  const overrideCount = overrideChars.length < overrideCategories.length ? overrideChars.length : overrideCategories.length
 
+  /** @invariant safeInteger(start) && 0 <= start && safeInteger(length) && length === text.length && safeInteger(overrideCount) && overrideCount <= overrideChars.length && overrideCount <= overrideCategories.length && classIndex.length === 4352 */
   for (let start = 0; start < length;) { // rbbi.cpp:809-813
     let dictionaryCharCount = 0
     let result = start
     let boundary = -1
     let pos = start
     let c = text.charCodeAt(pos++)
-    if ((c & 0xfc00) === 0xd800 && pos < length) {
+    if (c >= 0xd800 && c <= 0xdbff && pos < length) {
       const trail = text.charCodeAt(pos)
-      if ((trail & 0xfc00) === 0xdc00) { pos++; c = ((c - 0xd800) << 10) + trail - 0xdc00 + 0x10000 }
+      if (trail >= 0xdc00 && trail <= 0xdfff) { pos++; c = ((c - 0xd800) << 10) + (trail - 0xdc00) + 0x10000 }
     }
     let atEnd = false
     let ended = false
     let row = START_STATE * width
     let category = 0
 
+    /** @invariant safeInteger(start) && 0 <= start && safeInteger(boundary) && -1 <= boundary && safeInteger(result) && 0 <= result && result <= length && safeInteger(pos) && 0 <= pos && pos <= length && safeInteger(c) && 0 <= c && c <= 0x10ffff && safeInteger(length) && length === text.length && safeInteger(overrideCount) && overrideCount <= overrideChars.length && overrideCount <= overrideCategories.length && classIndex.length === 4352 */
     for (;;) {
       if (atEnd) { // rbbi.cpp:832-843
         if (ended) break
@@ -356,26 +453,37 @@ export function markRuleBoundaries(r: BreakRules, text: string, flags: Uint8Arra
         category = 1
       } else { // rbbi.cpp:850-855, with Apple's overrides (apple-rbbi.cpp:1061-1084)
         let overridden = false
+        /** @invariant safeInteger(i) && safeInteger(overrideCount) && 0 <= i && overrideCount <= overrideChars.length && overrideCount <= overrideCategories.length && classIndex.length === 4352 */
         for (let i = 0; i < overrideCount; i++) {
-          if (c === overrideChars[i]) { category = overrides.categories[i]!; overridden = true; break }
+          if (c === overrideChars[i]) { category = overrideCategories[i]!; overridden = true; break }
         }
         if (!overridden) {
-          category = getClass(r.classes, c)
+          category = getClassFrom(classIndex, classValues, c)
           if (category >= dictionaryStart) dictionaryCharCount++
         }
       }
-      const state = rows[row + 3 + category]! // rbbi.cpp:874-877
+      const state = rows[row + 3 + category] // rbbi.cpp:874-877
+      // domain guard (packed-table): unpacked ICU RBBI next-state lookup at [row, category]
+      if (state === undefined) failRange('RBBI next-state entry out of range')
       row = state * width
 
-      const accepting = rows[row]! // rbbi.cpp:880-896
+      const accepting = rows[row] // rbbi.cpp:880-896
+      // domain guard (packed-table): unpacked ICU RBBI accepting-state lookup at [row]
+      if (accepting === undefined) failRange('RBBI accepting-state entry out of range')
       if (accepting === ACCEPTING_UNCONDITIONAL) {
         result = pos
-      } else if (accepting > ACCEPTING_UNCONDITIONAL && matches[accepting]! >= 0) {
-        boundary = matches[accepting]!
-        break
+      } else if (accepting > ACCEPTING_UNCONDITIONAL) {
+        // domain guard (packed-table): unpacked ICU RBBI look-ahead match slot index
+        const match = matches[accepting] ?? failRange('RBBI look-ahead match slot out of range')
+        if (Number.isSafeInteger(match) && match >= 0) {
+          boundary = match
+          break
+        }
       }
 
-      const rule = rows[row + 1]! // rbbi.cpp:904-910
+      const rule = rows[row + 1] // rbbi.cpp:904-910
+      // domain guard (packed-table): unpacked ICU RBBI rule-slot index lookup at [row + 1]
+      if (rule === undefined) failRange('RBBI rule-slot entry out of range')
       if (rule > ACCEPTING_UNCONDITIONAL) matches[rule] = pos
 
       if (state === STOP_STATE) break // rbbi.cpp:912-917
@@ -385,9 +493,9 @@ export function markRuleBoundaries(r: BreakRules, text: string, flags: Uint8Arra
           atEnd = true
         } else {
           c = text.charCodeAt(pos++)
-          if ((c & 0xfc00) === 0xd800 && pos < length) {
+          if (c >= 0xd800 && c <= 0xdbff && pos < length) {
             const trail = text.charCodeAt(pos)
-            if ((trail & 0xfc00) === 0xdc00) { pos++; c = ((c - 0xd800) << 10) + trail - 0xdc00 + 0x10000 }
+            if (trail >= 0xdc00 && trail <= 0xdfff) { pos++; c = ((c - 0xd800) << 10) + (trail - 0xdc00) + 0x10000 }
           }
         }
       }
@@ -402,32 +510,25 @@ export function markRuleBoundaries(r: BreakRules, text: string, flags: Uint8Arra
       }
     }
     flags[boundary] = 1
-    if (dictionaryCharCount > 0) markDictionaryWords(r, text, start, boundary, flags)
+    if (dictionaryCharCount > 0) markDictionaryWords(classIndex, classValues, dictionaryStart, text, start, boundary, flags)
     start = boundary // rbbi.cpp:945
   }
 }
 
 // --- Line tables ---
 
-type ChromiumLineTable = 'line_normal' | 'line_normal_cj'
-
-// Line_Break=SA for one code point: the line rules' dictionary categories.
-function isComplexContext(rules: BreakRules, c: number): boolean {
-  return getClass(rules.classes, c) >= rules.dictCategoriesStart
-}
-
-function markDictionaryWords(rules: BreakRules, text: string, start: number, end: number, flags: Uint8Array): void {
+/** @requires classIndex.length === 4352 && safeInteger(start) && 0 <= start */
+function markDictionaryWords(classIndex: Uint16Array, classValues: Uint8Array, dictionaryStart: number, text: string, start: number, end: number, flags: Uint8Array): Effects<{ "flags[*]": "grow"; "flags[#]": "any"; "@state": "any" }, void> {
   let runStart = -1
+  /** @invariant safeInteger(i) && 0 <= i && classIndex.length === 4352 */
   for (let i = start; i <= end;) {
     let dictionary = false
-    let size = 1
-    if (i < end) {
-      let c = text.charCodeAt(i)
-      if ((c & 0xfc00) === 0xd800 && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
-        c = ((c - 0xd800) << 10) + text.charCodeAt(i + 1) - 0xdc00 + 0x10000
-        size = 2
-      }
-      dictionary = isComplexContext(rules, c)
+    let next = i
+    if (i < end && i < text.length) {
+      const c = readCodePoint(text, i, text.length)
+      if (c > 0xffff && i + 1 < text.length) next = i + 2
+      else next = i + 1
+      dictionary = getClassFrom(classIndex, classValues, c) >= dictionaryStart
     }
     if (dictionary) {
       if (runStart < 0) runStart = i
@@ -439,7 +540,8 @@ function markDictionaryWords(rules: BreakRules, text: string, start: number, end
       }
       runStart = -1
     }
-    i += size
+    if (next === i) break
+    i = next
   }
 }
 
@@ -453,8 +555,18 @@ const IDEOGRAPHIC_SPACE = 0x3000
 
 // --- Blink ---
 
+const PAIR_TABLE_LENGTH = 6244
+
 let blinkPairs: Uint8Array | null = null
 let blinkDefaultLocale: string | undefined
+
+/** @ensures result.length === 6244 */
+function getBlinkPairs(): Effects<{ "@state": "any" }, Uint8Array> {
+  if (blinkPairs === null || blinkPairs.length !== PAIR_TABLE_LENGTH) {
+    blinkPairs = unpackTableWithLength(blinkLinePairsPacked, PAIR_TABLE_LENGTH)
+  }
+  return blinkPairs
+}
 
 // Blink's default language as Intl shows it (getBlinkLineBreaks), read once.
 export function getBlinkDefaultLocale(): string {
@@ -466,14 +578,15 @@ const CAN_BREAK = 1
 const UNKNOWN = 2
 
 // tbi.h:203-205
-function isBlinkBreakableSpace(c: number): boolean {
+function isBlinkBreakableSpace(c: number): Effects<{}, boolean> {
   return c === SPACE || c === TAB || c === LF
 }
 
 // Context::ShouldBreakFast, tbi.cc:216-260, with soft hyphens enabled (hyphens: manual).
 // The pair table is Chromium's generated kFastLineBreakTable for U+0021..U+00FF
 // (gen.cc:422-551).
-function shouldBreakFast(pairs: Uint8Array, lastLast: number, last: number, ch: number): number {
+/** @requires pairs.length === 6244 && safeInteger(last) && safeInteger(ch) */
+function shouldBreakFast(pairs: Uint8Array, lastLast: number, last: number, ch: number): Effects<{}, number> {
   if (last < 0x21 || ch < 0x21) return NO_BREAK
   if (last === 0x2d) {
     if (ch <= 0x7f) {
@@ -493,10 +606,11 @@ function shouldBreakFast(pairs: Uint8Array, lastLast: number, last: number, ch: 
 }
 
 // ShouldKeepAfterKeepAll, tbi.cc:157-165, per UTF-16 code unit.
-function shouldKeepAfterKeepAll(rules: BreakRules, lastLast: number, last: number, ch: number): boolean {
+/** @requires classIndex.length === 4352 && safeInteger(lastLast) && 0 <= lastLast && lastLast <= 0xffff && safeInteger(last) && 0 <= last && last <= 0xffff && safeInteger(ch) && 0 <= ch && ch <= 0xffff */
+function shouldKeepAfterKeepAll(classIndex: Uint16Array, classValues: Uint8Array, dictionaryStart: number, lastLast: number, last: number, ch: number): Effects<{ "@state": "any" }, boolean> {
   const pre = hasProperty(last, MARK) ? lastLast : last
-  return hasProperty(pre, LETTER_OR_NUMBER) && !isComplexContext(rules, pre) &&
-    hasProperty(ch, LETTER_OR_NUMBER) && !isComplexContext(rules, ch)
+  return hasProperty(pre, LETTER_OR_NUMBER) && getClassFrom(classIndex, classValues, pre) < dictionaryStart &&
+    hasProperty(ch, LETTER_OR_NUMBER) && getClassFrom(classIndex, classValues, ch) < dictionaryStart
 }
 
 // Where a line may start in text Blink collapsed as Pretext does: flags[i] = 1 for
@@ -517,29 +631,33 @@ function shouldKeepAfterKeepAll(rules: BreakRules, lastLast: number, last: numbe
 // so preparation gives the scan that language from Intl for a page without one
 // (getPreparationLanguage in src/measurement.ts); navigator.language follows the accept
 // languages instead. Without a document the scan reads root.
-export function getBlinkLineBreaks(text: string, keepAll: boolean, language: string | null): Uint8Array {
+/** @ensures result.length === text.length + 1 */
+export function getBlinkLineBreaks(text: string, keepAll: boolean, language: string | null): Effects<{ "@state": "any" }, Uint8Array> {
   const length = text.length
   const breaks = new Uint8Array(length + 1)
   if (length < 2) return breaks
-  const pairs = blinkPairs ??= unpackTable(blinkLinePairsPacked)
-  const table: ChromiumLineTable = getBreakLanguage(language) === 'zh' ? 'line_normal_cj' : 'line_normal'
-  const rules = getBreakRules(`chromium/${table}`)
+  const pairs = getBlinkPairs()
+  const rules = getBreakRules(getBreakLanguage(language) === 'zh' ? 'chromium/line_normal_cj' : 'chromium/line_normal')
+  const classIndex = rules.classes.index
+  const classValues = rules.classes.values
+  const dictionaryStart = rules.dictCategoriesStart
   let icu: Uint8Array | null = null
   let lastLast = 0
   let last = text.charCodeAt(0)
+  /** @invariant safeInteger(i) && safeInteger(lastLast) && 0 <= lastLast && lastLast <= 0xffff && safeInteger(last) && 0 <= last && last <= 0xffff && safeInteger(length) && 1 <= i && length === text.length && pairs.length === 6244 && breaks.length === text.length + 1 && classIndex.length === 4352 */
   for (let i = 1; i < length; lastLast = last, last = text.charCodeAt(i), i++) {
     const ch = text.charCodeAt(i)
     if (isBlinkBreakableSpace(ch)) continue // tbi.cc:284-291
     if (isBlinkBreakableSpace(last)) { breaks[i] = 1; continue }
     const fast = shouldBreakFast(pairs, lastLast, last, ch)
     if (fast === CAN_BREAK) { breaks[i] = 1; continue } // tbi.cc:305-309
-    if (keepAll && shouldKeepAfterKeepAll(rules, lastLast, last, ch)) continue // tbi.cc:338-344
+    if (keepAll && shouldKeepAfterKeepAll(classIndex, classValues, dictionaryStart, lastLast, last, ch)) continue // tbi.cc:338-344
     if (fast === NO_BREAK) continue // tbi.cc:346-348
     // tbi.cc:350-383: ICU's first boundary after i - 1 is i exactly when i is a boundary,
     // since the unit before it isn't a space here.
     if (icu === null) {
       icu = new Uint8Array(length + 1)
-      markRuleBoundaries(rules, text, icu)
+      markRuleBoundariesWith(rules, classIndex, classValues, text, icu, NO_OVERRIDES)
     }
     if (icu[i] === 1) breaks[i] = 1
   }
@@ -564,26 +682,38 @@ const PF = 1024
 const WEIRD = 32768
 
 let webkitPairs: Uint8Array | null = null
-type WebKitLineRules = { readonly rules: BreakRules, readonly overrides: CategoryOverrides }
+
+/** @ensures result.length === 6244 */
+function getWebKitPairs(): Effects<{ "@state": "any" }, Uint8Array> {
+  if (webkitPairs === null || webkitPairs.length !== PAIR_TABLE_LENGTH) {
+    webkitPairs = unpackTableWithLength(webkitLinePairsPacked, PAIR_TABLE_LENGTH)
+  }
+  return webkitPairs
+}
+type WebKitLineRules = {
+  /** @stable */
+  readonly rules: BreakRules
+  readonly overrides: CategoryOverrides
+}
 const webkitLineRules = new Map<string, WebKitLineRules>()
 
 // BP.h:125-139 with NoBreakSpaceBehavior::Normal.
-function isWebKitBreakableSpace(c: number): boolean {
+function isWebKitBreakableSpace(c: number): Effects<{}, boolean> {
   return c === SPACE || c === LF || c === TAB || c === LINE_SEPARATOR || c === PARAGRAPH_SEPARATOR
 }
 
-function isASCIIDigit(c: number): boolean {
+function isASCIIDigit(c: number): Effects<{}, boolean> {
   return c >= 0x30 && c <= 0x39
 }
 
-function isASCIIAlpha(c: number): boolean {
+function isASCIIAlpha(c: number): Effects<{}, boolean> {
   const lower = c | 0x20
   return lower >= 0x61 && lower <= 0x7a
 }
 
 // BP.h:330-539. The 0x3000..0x303F switch reads only the low five bits, so it answers for
 // 0x3020..0x303F too.
-function classify(c: number): number {
+function classify(c: number): Effects<{}, number> {
   switch (c >> 7) {
     case 0:
       switch (c >> 4) {
@@ -652,59 +782,74 @@ function classify(c: number): number {
 // CachedLineBreakIteratorFactory (TBI.h:236-351) with two characters of prior context
 // (TBI.h:239-290), and ubrk_following over the prior context followed by the text
 // (TBIICU.h:99-124, 136-142).
+/** @invariant safeInteger(this.priorLength) && 0 <= this.priorLength && this.priorLength <= 2 && safeInteger(this.last) */
 type Factory = {
+  /** @stable */
   readonly text: string
-  secondToLast: number
-  last: number
+  readonly secondToLast: number
+  /** @stable */
+  readonly last: number
   // PriorContext::length counts trailing non-zero characters (TBI.h:277-283).
-  priorLength: number
+  /** @stable */
+  readonly priorLength: number
+  /** @stable */
   readonly line: WebKitLineRules
   nextBoundary: Int32Array | null
 }
 
-function createFactory(text: string, line: WebKitLineRules): Factory {
-  return { text, secondToLast: 0, last: 0, priorLength: 0, line, nextBoundary: null }
+/** @requires safeInteger(priorLength) && 0 <= priorLength && priorLength <= 2 && safeInteger(last) */
+function createFactory(text: string, line: WebKitLineRules, secondToLast: number, last: number, priorLength: number): Effects<{}, Factory> {
+  return { text, secondToLast, last, priorLength, line, nextBoundary: null }
 }
 
 // The first ICU boundary after `location`, or -1. `location` is -1 only with a prior
 // context; WebKit's unsigned arithmetic then lands on the last prior character
 // (TBIICU.h:136-142).
-function following(f: Factory, location: number): number {
+/** @requires classIndex.length === 4352 && safeInteger(location) && -1 <= location
+ *  @ensures safeInteger(result) */
+function following(f: Factory, location: number, classIndex: Uint16Array, classValues: Uint8Array): Effects<{ "f.nextBoundary": "any"; "@state": "any" }, number> {
+  const priorLength = f.priorLength
   let next = f.nextBoundary
   if (next === null) {
-    const prior = f.priorLength === 2
+    const prior = priorLength === 2
       ? String.fromCharCode(f.secondToLast, f.last)
-      : f.priorLength === 1 ? String.fromCharCode(f.last) : ''
+      : priorLength === 1 ? String.fromCharCode(f.last) : ''
     const text = prior + f.text
     const flags = new Uint8Array(text.length + 1)
-    markRuleBoundaries(f.line.rules, text, flags, f.line.overrides)
-    next = new Int32Array(text.length + 2)
-    next[text.length + 1] = -1
-    for (let p = text.length; p >= 0; p--) next[p] = flags[p] === 1 ? p : next[p + 1]!
-    f.nextBoundary = next
+    markRuleBoundariesWith(f.line.rules, classIndex, classValues, text, flags, f.line.overrides)
+    const fresh = new Int32Array(text.length + 2)
+    const freshLen = fresh.length
+    fresh[freshLen - 1] = -1
+    /** @invariant safeInteger(p) && safeInteger(freshLen) && -2 <= p && p <= freshLen - 2 && freshLen === fresh.length */
+    for (let p = freshLen - 2; p >= 0; p--) fresh[p] = flags[p] === 1 ? p : fresh[p + 1]!
+    next = f.nextBoundary = fresh
   }
-  const o = location + f.priorLength + 1
-  if (o >= next.length) return -1
+  if (location >= next.length - priorLength - 1) return -1
+  const o = location + priorLength + 1
   const b = next[o]!
-  return b < 0 ? -1 : b - f.priorLength
+  return b < 0 ? -1 : b - priorLength
 }
 
 // BP.h:142-255 for LineBreakRules::Normal, WordBreakBehavior::Normal and
 // NoBreakSpaceBehavior::Normal. During the fast-forward over units where ICU agrees
 // (BP.h:241-249) the characters before are not read again.
-function nextBreakablePosition(pairs: Uint8Array, f: Factory, startPosition: number): number {
+/** @requires pairs.length === 6244 && classIndex.length === 4352 && safeInteger(startPosition) && 0 <= startPosition
+ *  @ensures safeInteger(result) && 0 <= result */
+function nextBreakablePosition(pairs: Uint8Array, f: Factory, classIndex: Uint16Array, classValues: Uint8Array, startPosition: number): Effects<{ "f.nextBoundary": "any"; "@state": "any" }, number> {
   const s = f.text
   const length = s.length
   if (startPosition === 0 && f.priorLength === 0) {
     if (length <= 1) return length
     startPosition++
   }
+  if (startPosition >= length) return length
   let beforeBefore = startPosition > 1 ? s.charCodeAt(startPosition - 2) : f.secondToLast
   let before = startPosition > 0 ? s.charCodeAt(startPosition - 1) : f.last
   let beforeType = 0
   let after = 0
   let afterType = 0
   let nextBreak = -1
+  /** @invariant safeInteger(i) && safeInteger(length) && safeInteger(nextBreak) && safeInteger(before) && safeInteger(after) && 0 <= i && length === f.text.length && classIndex.length === 4352 */
   for (let i = startPosition; i < length; beforeBefore = before, before = after, beforeType = afterType, i++) {
     after = s.charCodeAt(i)
     afterType = 0
@@ -742,9 +887,11 @@ function nextBreakablePosition(pairs: Uint8Array, f: Factory, startPosition: num
       if ((pair & ID) !== 0) return i
     }
     // ICU lookup.
-    if (nextBreak < i) nextBreak = following(f, i - 1)
+    if (nextBreak < i) nextBreak = following(f, i - 1, classIndex, classValues)
     if (nextBreak >= 0 && i < nextBreak) {
-      for (const max = Math.min(nextBreak, length - 1); i < max; beforeBefore = before, before = after, beforeType = afterType, i++) {
+      const max = nextBreak < length - 1 ? nextBreak : length - 1
+      /** @invariant safeInteger(i) && safeInteger(length) && safeInteger(nextBreak) && safeInteger(max) && safeInteger(before) && safeInteger(after) && 0 <= i && i < length && max <= length - 1 && length === f.text.length */
+      for (; i < max; beforeBefore = before, before = after, beforeType = afterType, i++) {
         const lookahead = s.charCodeAt(i + 1)
         if (lookahead <= 0xff && !isASCIIAlpha(lookahead)) break
       }
@@ -756,7 +903,10 @@ function nextBreakablePosition(pairs: Uint8Array, f: Factory, startPosition: num
 
 // BP.h:258-274: keep-all breaks at spaces, before ZWSP and after U+3000, and with
 // punctuation breaks after any punctuation but the text's last character.
-function nextBreakableSpace(s: string, startPosition: number, punctuationBreaks: boolean): number {
+/** @requires safeInteger(startPosition) && 0 <= startPosition
+ *  @ensures safeInteger(result) && 0 <= result */
+function nextBreakableSpace(s: string, startPosition: number, punctuationBreaks: boolean): Effects<{ "@state": "any" }, number> {
+  /** @invariant safeInteger(i) && 0 <= i */
   for (let i = startPosition; i < s.length; i++) {
     const c = s.charCodeAt(i)
     if (isWebKitBreakableSpace(c) || c === ZWSP) return i
@@ -770,26 +920,30 @@ function nextBreakableSpace(s: string, startPosition: number, punctuationBreaks:
 // ko, line_cj.brk for zh and line.brk otherwise, plus the locale's quotation remap
 // (apple-brkiter.cpp:458-473, apple-rbbi.cpp:406-487), looked up with ICU's parent fallback
 // under ICU's case: lowercase language, title-case script, uppercase region (uloc_getName).
-export function getWebKitLineRules(language: string | null): WebKitLineRules {
+const appleQuoteRemapTable: ReadonlyMap<string, readonly number[]> = new Map(Object.entries(appleQuoteRemaps))
+
+/** @ensures result.rules.classes.index.length === 4352 */
+export function getWebKitLineRules(language: string | null): Effects<{ "@state": "any" }, WebKitLineRules> {
   const locale = language ?? ''
   let line = webkitLineRules.get(locale)
-  if (line !== undefined) return line
+  if (line !== undefined && line.rules.classes.index.length === 0x1100) return line
   const breakLanguage = getBreakLanguage(locale)
   const rules = getBreakRules(breakLanguage === 'ja' || breakLanguage === 'ko' ? 'apple/line_normal' : breakLanguage === 'zh' ? 'apple/line_cj' : 'apple/line')
   const subtags = locale.split(/[-_]/)
-  let name = subtags[0]!.toLowerCase()
+  let name = (subtags[0] ?? '').toLowerCase()
   for (let k = 1; k < subtags.length; k++) {
     const subtag = subtags[k]!
-    name += '_' + (subtag.length === 4 ? subtag[0]!.toUpperCase() + subtag.slice(1).toLowerCase() : subtag.toUpperCase())
+    name += '_' + (subtag.length === 4 ? subtag.charAt(0).toUpperCase() + subtag.slice(1).toLowerCase() : subtag.toUpperCase())
   }
-  let remap = appleQuoteRemaps[name]
+  let remap = appleQuoteRemapTable.get(name)
   while (remap === undefined) {
     const cut = name.lastIndexOf('_')
     name = cut < 0 ? '' : name.slice(0, cut)
-    remap = appleQuoteRemaps[name]
+    remap = appleQuoteRemapTable.get(name)
   }
   const chars: number[] = []
   const categories: number[] = []
+  /** @invariant safeInteger(k) && 0 <= k && chars.length === categories.length && rules.classes.index.length === 4352 */
   for (let k = 0; k < remap.length; k += 2) {
     chars.push(remap[k]!)
     categories.push(getClass(rules.classes, remap[k + 1] === 0 ? 0x7b : 0x7d))
@@ -809,14 +963,18 @@ const SOFT_LINE_BREAK = 2
 // boundary that isn't next to a forced break. A U+2028 or U+2029 that starts an item
 // forces a break after it, marked FORCED_BREAK; one that ICU's fast-forward passed stays
 // inside a text item and doesn't.
+/** @ensures result.length === source.length + 1 */
 export function getWebKitLineBreaks(
   source: string,
   preserveNewlines: boolean,
   keepAll: boolean,
   language: string | null,
-): Uint8Array {
-  const pairs = webkitPairs ??= unpackTable(webkitLinePairsPacked)
-  const f = createFactory(source, getWebKitLineRules(language))
+): Effects<{ "@state": "any" }, Uint8Array> {
+  const pairs = getWebKitPairs()
+  const line = getWebKitLineRules(language)
+  const classIndex = line.rules.classes.index
+  const classValues = line.rules.classes.values
+  const f = createFactory(source, line, 0, 0, 0)
   const length = source.length
   const breaks = new Uint8Array(length + 1)
   // WebKit stores a text holding a code unit above U+00FF in 16 bits, where keep-all also
@@ -825,6 +983,7 @@ export function getWebKitLineBreaks(
   for (let i = 0; keepAll && i < length && !sixteenBit; i++) sixteenBit = source.charCodeAt(i) > 0xff
   let previousKind = -1
   // handleTextContent, IIB:924-1051, for hyphens manual and nbsp-mode normal.
+  /** @invariant safeInteger(position) && 0 <= position && pairs.length === 6244 && classIndex.length === 4352 */
   for (let position = 0; position < length;) {
     let kind = WHITESPACE
     let end = position
@@ -836,6 +995,7 @@ export function getWebKitLineBreaks(
       if (c !== LF) breaks[end] = FORCED_BREAK
     } else {
       // handleWhitespace, IIB:963-992, with moveToNextNonWhitespacePosition (IIB:55-73).
+      /** @invariant safeInteger(end) && 0 <= end && pairs.length === 6244 && classIndex.length === 4352 */
       for (; end < length; end++) {
         const c = source.charCodeAt(end)
         if (c !== SPACE && c !== TAB && (preserveNewlines || c !== LF)) break
@@ -845,8 +1005,9 @@ export function getWebKitLineBreaks(
         // TU:398-422 with line-break auto (LineMode Default, TU:450-466) and BP.h:287-300.
         kind = TEXT
         end = length
+        /** @invariant safeInteger(p) && 0 <= p && pairs.length === 6244 && classIndex.length === 4352 */
         for (let p = position; p < length; p++) {
-          const next = keepAll ? nextBreakableSpace(source, p, sixteenBit) : nextBreakablePosition(pairs, f, p)
+          const next = keepAll ? nextBreakableSpace(source, p, sixteenBit) : nextBreakablePosition(pairs, f, classIndex, classValues, p)
           if (next !== position) { end = next; break }
         }
       }
@@ -869,17 +1030,18 @@ export function getWebKitLineBreaks(
 // (IIB:954-962), so no break comes before one, and wrapping is allowed next to a
 // white-space item (IFU:406-418), which a box's preserved spaces and tabs make
 // (IIB:963-992).
-export function getWebKitBreakBetweenItems(previous: string, next: string, keepAll: boolean, language: string | null): boolean {
+export function getWebKitBreakBetweenItems(previous: string, next: string, keepAll: boolean, language: string | null): Effects<{ "@state": "any" }, boolean> {
   const last = previous.charCodeAt(previous.length - 1)
   const first = next.charCodeAt(0)
   if (first === LF || first === LINE_SEPARATOR || first === PARAGRAPH_SEPARATOR) return false
   if (last === SPACE || last === TAB || first === SPACE || first === TAB) return true
   if (keepAll) return nextBreakableSpace(next, 0, false) === 0
-  const pairs = webkitPairs ??= unpackTable(webkitLinePairsPacked)
-  const f = createFactory(next, getWebKitLineRules(language))
+  const pairs = getWebKitPairs()
   const n = previous.length
-  f.secondToLast = n > 1 ? previous.charCodeAt(n - 2) : 0
-  f.last = n > 0 ? previous.charCodeAt(n - 1) : 0
-  f.priorLength = f.last === 0 ? 0 : f.secondToLast === 0 ? 1 : 2
-  return nextBreakablePosition(pairs, f, 0) === 0
+  const secondToLast = n > 1 ? previous.charCodeAt(n - 2) : 0
+  const lastChar = n > 0 ? previous.charCodeAt(n - 1) : 0
+  const priorLength = lastChar === 0 ? 0 : secondToLast === 0 ? 1 : 2
+  const line = getWebKitLineRules(language)
+  const f = createFactory(next, line, secondToLast, lastChar, priorLength)
+  return nextBreakablePosition(pairs, f, line.rules.classes.index, line.rules.classes.values, 0) === 0
 }

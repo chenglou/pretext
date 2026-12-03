@@ -2,6 +2,7 @@
 // the facts the line walkers read at a line's edges. layout.ts and rich-inline.ts prepare
 // through it, as they walk through line-break.ts.
 
+import { failRange } from './checked.js'
 import { getHanKerningTrims, textMayHanKern, type HanKerningTrims } from './han-kerning.js'
 import { findGraphemeEnds, type GraphemeTable } from './graphemes.js'
 import { scriptClassFacts } from './generated/engine-break-data.js'
@@ -21,7 +22,6 @@ import {
   UNBROKEN,
   ZERO_WIDTH_BREAK,
   ZERO_WIDTH_GLUE,
-  type SegmentKindCode,
   type TextAnalysis,
 } from './analysis.js'
 import {
@@ -49,16 +49,14 @@ import {
   type SegmentMetrics,
   zeros,
 } from './measurement.js'
-import type { PreparedText } from './layout.js'
 import type { PreparedLineBreakData } from './line-break.js'
-import type { PreparedSegments } from './line-text.js'
 
 // Text and spaces take letter spacing after each grapheme; a ZWSP takes none.
-function countRenderedSpacingGraphemes(text: string, kind: SegmentKindCode, graphemeTable: GraphemeTable): number {
+function countRenderedSpacingGraphemes(text: string, kind: number, graphemeTable: GraphemeTable): Effects<{ "@state": "any" }, number> {
   return kind === ZERO_WIDTH_BREAK ? 0 : findGraphemeEnds(graphemeTable, text, 0, text.length, null)
 }
 
-function addInternalLetterSpacing(width: number, graphemeCount: number, letterSpacing: number): number {
+function addInternalLetterSpacing(width: number, graphemeCount: number, letterSpacing: number): Effects<{}, number> {
   return graphemeCount > 1 ? width + (graphemeCount - 1) * letterSpacing : width
 }
 
@@ -81,14 +79,14 @@ const leadingCombiningMarkRe = lazyRegExp(String.raw`^\p{M}`, 'u')
 const numericRunRe = /^[\p{Nd}:\-/×,.+\u2013\u2014]+$/u
 const controlCharacterRe = /^[\p{Cc}\u2028\u2029]$/u
 
-function needsComplexTextPath(text: string): boolean {
+function needsComplexTextPath(text: string): Effects<{}, boolean> {
   let previousIsEmoji = false
   for (let i = 0; i < text.length;) {
     const codePoint = text.codePointAt(i)!
     i += codePoint > 0xFFFF ? 2 : 1
     if (codePoint === 0x200D && previousIsEmoji) return true
     previousIsEmoji = codePoint > 0xFFFF && extendedPictographicRe.test(String.fromCodePoint(codePoint))
-    for (let range = 0; range < complexTextPathRanges.length && codePoint >= complexTextPathRanges[range]!; range += 2) {
+    for (let range = 0; range + 1 < complexTextPathRanges.length && codePoint >= complexTextPathRanges[range]!; range += 2) {
       if (codePoint <= complexTextPathRanges[range + 1]!) return true
     }
   }
@@ -99,7 +97,7 @@ function needsComplexTextPath(text: string): boolean {
 // has, or an explicit bidi control.
 const mixedDirectionRe = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF\u200F\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}\u202A-\u202E\u2066-\u2069]/u
 
-function isSpaceKind(kind: number): boolean {
+function isSpaceKind(kind: number): Effects<{}, boolean> {
   return kind === SPACE || kind === PRESERVED_SPACE
 }
 
@@ -139,13 +137,20 @@ export const OPENING_BRACKET_SHIFT = 14
 
 // Every code point's class, unpacked when a text first asks for a script.
 let scriptClasses: ClassTable | null = null
-function getScriptFacts(c: number): number {
-  return scriptClassFacts[getClass(scriptClasses ??= unpackClasses('chromium/script'), c)]!
+/** @requires safeInteger(c) && 0 <= c && c <= 0x10ffff */
+function getScriptFacts(c: number): Effects<{ "@state": "any" }, number> {
+  let classes = scriptClasses
+  if (classes === null || classes.index.length !== 0x1100) {
+    classes = scriptClasses = unpackClasses('chromium/script')
+  }
+  // domain guard (packed-table): unpacked chromium/script class byte lookup into 25-entry scriptClassFacts
+  return scriptClassFacts[getClass(classes, c)] ?? failRange('script class index out of range')
 }
 
 // The facts of the character at text[i], with the scripts it has there, as Blink reads them
 // (GetScripts, script_run_iterator.cc:118-215).
-function getScriptFactsAt(text: string, i: number): number {
+/** @requires safeInteger(i) && 0 <= i && i < text.length */
+function getScriptFactsAt(text: string, i: number): Effects<{ "@state": "any" }, number> {
   const c = text.codePointAt(i)!
   const facts = getScriptFacts(c)
   const next = i + (c > 0xFFFF ? 2 : 1)
@@ -159,7 +164,7 @@ function getScriptFactsAt(text: string, i: number): number {
 // Whether a text holds a character whose scripts are cursive, or a mark that gives them: no
 // other text has a grapheme that takes no letter spacing. ASCII, which is Latin letters and
 // Common characters, has neither.
-function mayHoldCursive(text: string): boolean {
+function mayHoldCursive(text: string): Effects<{ "@state": "any" }, boolean> {
   for (let i = 0; i < text.length; i++) {
     if (text.charCodeAt(i) < 0x80) continue
     const facts = getScriptFacts(text.codePointAt(i)!)
@@ -170,8 +175,17 @@ function mayHoldCursive(text: string): boolean {
 
 // How far a text's script runs are read, the scripts the run there can be in, and each
 // bracket open there: its opening character, then the script of the run it was opened in,
-// 0 while that run goes on.
-type ScriptRuns = { read: number, scripts: number, openBrackets: number[] }
+// 0 while that run goes on. Confined module scratch state reset at each measureAnalysis() call.
+// REFACTOR (effect-framing): hoist ScriptRuns into module-private @state so readScriptRuns frames against measureAnalysisInto's local and parameter arrays
+let scriptRead: number = 0
+let scriptMask: number = 31 // ANY_SCRIPT
+const scriptOpenBrackets: number[] = []
+
+function resetScriptRuns(): Effects<{ "@state": "any" }, void> {
+  scriptRead = 0
+  scriptMask = ANY_SCRIPT
+  scriptOpenBrackets.splice(0)
+}
 
 // The scripts of the run text[to - 1] is in, read on from the last call as
 // ScriptRunIterator::Consume reads them (script_run_iterator.cc:325-429): a run keeps the
@@ -181,33 +195,44 @@ type ScriptRuns = { read: number, scripts: number, openBrackets: number[] }
 // that run has ended, among the last 32 opened, and closes the ones opened since; its own
 // stays open, so a second closing bracket goes back to that run too (OpenBracket,
 // CloseBracket and FixupStack, :431-489, :567-590).
-function readScriptRuns(runs: ScriptRuns, text: string, to: number): number {
-  const { openBrackets } = runs
-  while (runs.read < to || (runs.scripts === ANY_SCRIPT && runs.read < text.length)) {
-    const c = text.codePointAt(runs.read)!
-    const facts = getScriptFactsAt(text, runs.read)
+/** @requires safeInteger(to) && to <= text.length */
+function readScriptRuns(text: string, to: number): Effects<{ "@state": "any" }, number> {
+  let read = scriptRead
+  if (!(Number.isSafeInteger(read) && 0 <= read)) return scriptMask
+  /** @invariant safeInteger(read) && 0 <= read && safeInteger(to) && to <= text.length */
+  while (read < to || (scriptMask === ANY_SCRIPT && read < text.length)) {
+    const c = text.codePointAt(read)!
+    let nextRead: number
+    if (c > 0xFFFF) nextRead = read + 2
+    else nextRead = read + 1
+    const facts = getScriptFactsAt(text, read)
     let scripts = facts & ANY_SCRIPT
     // No bracket's code is as low as a run's script.
-    const opened = (facts & CLOSING_BRACKET) !== 0 ? openBrackets.lastIndexOf(c - (facts >> OPENING_BRACKET_SHIFT)) : -1
+    const opened = (facts & CLOSING_BRACKET) !== 0 ? scriptOpenBrackets.lastIndexOf(c - (facts >> OPENING_BRACKET_SHIFT)) : -1
     if (opened >= 0) {
-      if (openBrackets[opened + 1] !== 0) scripts = openBrackets[opened + 1]!
-      openBrackets.length = opened + 2
+      const saved = scriptOpenBrackets[opened + 1]
+      if (saved !== undefined && saved !== 0) scripts = saved
+      scriptOpenBrackets.splice(opened + 2)
     }
-    if ((runs.scripts & scripts) !== 0) {
-      runs.scripts &= scripts
+    if ((scriptMask & scripts) !== 0) {
+      scriptMask &= scripts
     } else {
       // The run that ends resolves to its first script (ResolveCurrentScript, :639-642), which
       // the brackets opened in it take.
-      for (let k = openBrackets.length - 1; k > 0 && openBrackets[k] === 0; k -= 2) openBrackets[k] = runs.scripts & -runs.scripts
-      runs.scripts = scripts
+      /** @invariant safeInteger(k) && k < scriptOpenBrackets.length && safeInteger(nextRead) && 0 <= nextRead && safeInteger(to) && to <= text.length */
+      for (let k = scriptOpenBrackets.length - 1; k > 0 && scriptOpenBrackets[k] === 0; k -= 2) {
+        scriptOpenBrackets[k] = scriptMask & -scriptMask
+      }
+      scriptMask = scripts
     }
     if ((facts & OPENING_BRACKET) !== 0) {
-      if (openBrackets.length === 64) openBrackets.splice(0, 2)
-      openBrackets.push(c, 0)
+      if (scriptOpenBrackets.length === 64) scriptOpenBrackets.splice(0, 2)
+      scriptOpenBrackets.push(c, 0)
     }
-    runs.read += c > 0xFFFF ? 2 : 1
+    read = nextRead
   }
-  return runs.scripts
+  scriptRead = read
+  return scriptMask
 }
 
 // Whether the space before the text segment text[at..end) is in the script run of the segment's
@@ -216,11 +241,15 @@ function readScriptRuns(runs: ScriptRuns, text: string, to: number): number {
 // space that has one script names that run, so the search back starts before the space, at
 // text[at - 2], and ends there; a closing bracket, or a character of several scripts, takes its
 // script from the runs before it, which are then read.
-function spaceSharesScriptRun(runs: ScriptRuns, text: string, at: number, end: number): boolean {
+function spaceSharesScriptRun(text: string, at: number, end: number): Effects<{ "@state": "any" }, boolean> {
+  // invariant check (analysis-ensures): TextAnalysis does not prove starts[mi] - ownStart + text.length <= own.length
+  if (!Number.isSafeInteger(at) || at < 0 || at >= text.length) failRange('script-run offset out of range')
   let scripts = getScriptFactsAt(text, at) & ANY_SCRIPT
   // A default ignorable with a script of its own, as U+3164, counts as the word's first letter.
-  for (let first = at; scripts === ANY_SCRIPT && first + 1 < end && hasProperty(text.charCodeAt(first), DEFAULT_IGNORABLE); first++) scripts = getScriptFactsAt(text, first + 1) & ANY_SCRIPT
+  /** @invariant safeInteger(first) && safeInteger(at) && 0 <= at && at <= first && first < text.length && at < text.length */
+  for (let first = at; scripts === ANY_SCRIPT && first + 1 < end && first + 1 < text.length && hasProperty(text.charCodeAt(first), DEFAULT_IGNORABLE); first++) scripts = getScriptFactsAt(text, first + 1) & ANY_SCRIPT
   if (scripts === ANY_SCRIPT) return true
+  /** @invariant safeInteger(i) && safeInteger(at) && i < text.length && 0 <= at && at < text.length */
   for (let i = at - 2; i >= 0; i--) {
     if ((text.charCodeAt(i) & 0xFC00) === 0xDC00 && i > 0) i--
     const facts = getScriptFactsAt(text, i)
@@ -230,7 +259,7 @@ function spaceSharesScriptRun(runs: ScriptRuns, text: string, at: number, end: n
     if ((before & (before - 1)) === 0) return (before & scripts) !== 0
     break
   }
-  return (readScriptRuns(runs, text, at) & scripts) !== 0
+  return (readScriptRuns(text, at) & scripts) !== 0
 }
 
 // The scripts whose letters join, Arabic, Syriac, N'Ko, Mandaic, Mongolian, Phags-pa and
@@ -252,25 +281,46 @@ function spaceSharesScriptRun(runs: ScriptRuns, text: string, at: number, end: n
 // character is a letter of a cursive script; in Blink those whose first character is in a
 // run that resolves to one and isn't a no-break space. A rich item's text starts a run of
 // its own (ENGINE_FOLLOWUPS.md, Letter spacing).
-function getUnspacedGraphemes(text: string, start: number, end: number, graphemeTable: GraphemeTable, runs: ScriptRuns | null): number[] | null {
-  const ends = new Int32Array(end - start)
-  const count = findGraphemeEnds(graphemeTable, text, start, end, ends)
-  let unspaced: number[] | null = null
-  for (let g = 0, at = start; g < count; at = ends[g++]!) {
-    const joins = runs === null ? (getScriptFacts(text.codePointAt(at)!) & CURSIVE_LETTER) !== 0
-      : readScriptRuns(runs, text, at + 1) === CURSIVE_SCRIPT && text.charCodeAt(at) !== 0xA0
-    if (joins) (unspaced ??= []).push(g)
+type UnspacedGraphemes = {
+  readonly ends: Int32Array
+  readonly count: number
+  readonly unspaced: Dense<number[]>
+}
+
+/** @ensures safeInteger(result.count) && 0 <= result.count && result.count <= result.ends.length
+ *  @ensures forall k in result.unspaced: safeInteger(result.unspaced[k]) && 0 <= result.unspaced[k] && result.unspaced[k] < result.count */
+function getUnspacedGraphemes(text: string, start: number, end: number, seg: string, graphemeTable: GraphemeTable, useRuns: boolean): Effects<{ "@state": "any" }, UnspacedGraphemes> {
+  const ends = new Int32Array(seg.length)
+  const count = findGraphemeEnds(graphemeTable, seg, 0, seg.length, ends)
+  const unspaced: Dense<number[]> = []
+  // invariant check (analysis-ensures): TextAnalysis does not prove starts[mi] - ownStart + text.length <= own.length for findGraphemeEnds
+  if (!(Number.isSafeInteger(start) && Number.isSafeInteger(end) && 0 <= start && start <= end && end <= text.length)) failRange('unspaced-grapheme segment range out of bounds')
+  /** @invariant safeInteger(g) && safeInteger(count) && safeInteger(start) && 0 <= count && 0 <= g && g <= count && count <= ends.length
+   *  @invariant forall k in unspaced: safeInteger(unspaced[k]) && 0 <= unspaced[k] && unspaced[k] < count */
+  for (let g = 0, at = start; g < count; at = start + ends[g++]!) {
+    // invariant check (analysis-ensures): TextAnalysis does not prove start + ends[g] stays within text.length
+    if (!Number.isSafeInteger(at) || at < 0 || at >= text.length) failRange('unspaced-grapheme offset out of range')
+    const joins = !useRuns ? (getScriptFacts(text.codePointAt(at)!) & CURSIVE_LETTER) !== 0
+      : readScriptRuns(text, at + 1) === CURSIVE_SCRIPT && text.charCodeAt(at) !== 0xA0
+    if (joins) unspaced.push(g)
   }
-  return unspaced
+  return { ends, count, unspaced }
 }
 
 // The lists of a rich-inline paragraph's handle that each item's measurement adds its segments
+
 // to; `segmentFlags` has room for them from `widths.length` on.
 export type ParagraphLists = {
-  widths: number[]
-  segmentFlags: Uint8Array
-  breakableFitAdvances: (number[] | null)[]
+  readonly widths: Dense<number[]>
+  readonly segmentFlags: Uint8Array
+  readonly breakableFitAdvances: Dense<(number[] | null)[]>
 }
+
+// What measureAnalysis() returns: a text's handle, or, for a rich-inline item, its paragraph's
+// lists with the item's segments added, whose segmentFlags has room for the segments after
+// them, beside the item's own other lists. Its fields are a handle's (PreparedLineData), whose
+// invariant, one flags byte per segment, this type does not state.
+export type MeasuredSegments = PreparedLineBreakData
 
 // The functions from here to measureAnalysis() are its loop's. They are given what they read
 // and not nested in it: nested, every call makes an object for the variables they read and
@@ -296,21 +346,26 @@ export type ParagraphLists = {
 // direction, where Safari measures the word alone (ENGINE_FOLLOWUPS.md, Bidi
 // levels, direction and script runs). Returns the zero-width breaks between the
 // text and the space, or null when the text takes no kerning.
-function getFollowingSpaceTail(analysis: TextAnalysis, analysisIndex: number, to: number): string | null {
+/** @requires safeInteger(analysisIndex) && safeInteger(to) && 0 <= analysisIndex && analysisIndex < to && to <= analysis.flags.length && to <= analysis.starts.length */
+function getFollowingSpaceTail(analysis: TextAnalysis, analysisIndex: number, to: number): Effects<{}, string | null> {
   const { normalized, spaceSources, starts, flags } = analysis
   let next = analysisIndex + 1
+  /** @invariant safeInteger(next) && safeInteger(to) && 0 <= next && next <= to && to <= flags.length && to <= starts.length */
   while (next < to && (flags[next]! & KIND_BITS) === ZERO_WIDTH_BREAK) next++
   if (next >= to) return null
   const nextKind = flags[next]! & KIND_BITS
   // A collapsed space's first source character: WebKit looks at the source after a text item.
   const spaceStart = starts[next]!
-  if ((nextKind !== SPACE && nextKind !== PRESERVED_SPACE) || (spaceSources === null ? normalized.charCodeAt(spaceStart) : spaceSources[spaceStart]!) !== 0x20) return null
+  if (nextKind !== SPACE && nextKind !== PRESERVED_SPACE) return null
+  if (spaceSources === null
+    ? normalized.charCodeAt(spaceStart) !== 0x20
+    : (!Number.isSafeInteger(spaceStart) || spaceStart < 0 || spaceStart >= spaceSources.length || spaceSources[spaceStart]! !== 0x20)) return null
   return normalized.slice(starts[analysisIndex + 1], spaceStart)
 }
 
 // A zero-width break before the space ends the measured item, so only the
 // item's kerning with the space is added to the text's own width.
-function getTailKerning(item: string, measurement: FontMeasurement, spaceWidth: number): number {
+function getTailKerning(item: string, measurement: FontMeasurement, spaceWidth: number): Effects<{ fields: "any" }, number> {
   return getFollowingSpaceMetrics(item, measurement).width - getSegmentMetrics(item, measurement).width - spaceWidth
 }
 
@@ -321,23 +376,133 @@ function getTailKerning(item: string, measurement: FontMeasurement, spaceWidth: 
 // A line counts it for the soft hyphens it passes, and in Gecko for the one it
 // ends at (returnsFromUnfitHyphen in src/line-break.ts). WebKit's return fits each
 // side as measured alone and takes none (unfitHyphenRetreat).
-function getJoinedNarrowing(analysis: TextAnalysis, analysisIndex: number, to: number, before: string | null, beforeMetrics: SegmentMetrics | null, measurement: FontMeasurement, emojiCorrection: number, lineFitEpsilon: number): number {
-  if (before === null) return 0
+/** @requires safeInteger(analysisIndex) && safeInteger(to) && 0 <= analysisIndex && analysisIndex < to && to <= analysis.flags.length && to <= analysis.texts.length */
+function getJoinedNarrowing(analysis: TextAnalysis, analysisIndex: number, to: number, before: string | null, beforeMetrics: SegmentMetrics | null, measurement: FontMeasurement, emojiCorrection: number, lineFitEpsilon: number): Effects<{ fields: "any"; "@state": "any" }, number> {
+  if (before === null || beforeMetrics === null) return 0
   const { texts, flags } = analysis
   let next = analysisIndex + 1
+  /** @invariant safeInteger(next) && safeInteger(to) && 0 <= next && next <= to && to <= flags.length && to <= texts.length */
   while (next < to && (flags[next]! & KIND_BITS) === SOFT_HYPHEN) next++
   if (next >= to || (flags[next]! & KIND_BITS) !== TEXT) return 0
   const after = texts[next]!
-  const apart = getCorrectedSegmentWidth(before, beforeMetrics!, measurement, emojiCorrection) + getTextWidth(after, measurement, emojiCorrection)
+  const apart = getCorrectedSegmentWidth(before, beforeMetrics, measurement, emojiCorrection) + getTextWidth(after, measurement, emojiCorrection)
   const together = getTextWidth(before + after, measurement, emojiCorrection)
   return apart - together > lineFitEpsilon ? apart - together : 0
+}
+
+// REFACTOR (branch-split): allocate null prefix by push and split on advances[idx] === null to establish shifted quantified invariant
+/** @requires safeInteger(base) && safeInteger(count) && 0 <= base && 0 <= count && base + count <= advances.length
+ *  @ensures result.length === count
+ *  @ensures forall k in result: advances[base + k] === null || result[k] === null || advances[base + k].length <= result[k].length */
+function emptyExtrasFor(advances: Dense<(number[] | null)[]>, base: number, count: number): Modifies<{}, Fresh<Dense<(number[] | null)[]>>> {
+  const res: Dense<(number[] | null)[]> = []
+  const nil: number[] | null = null
+  let k = 0
+  /** @invariant safeInteger(k) && safeInteger(base) && safeInteger(count) && 0 <= base && 0 <= k && k <= count && base + count <= advances.length && res.length === k
+   *  @invariant forall j in res: advances[base + j] === null || res[j] === null || advances[base + j].length <= res[j].length */
+  for (; k < count; k++) {
+    const idx = base + k
+    const a = advances[idx]
+    if (a === null) {
+      res.push(nil)
+    } else {
+      void a!
+      res.push(nil)
+    }
+  }
+  return res
+}
+
+// REFACTOR (loop-shape): copy extras[k] to res[0 + k] to convert shifted forall k in extras to unshifted forall i in advances
+/** @requires safeInteger(base) && base === 0 && advances.length === extras.length
+ *  @requires forall k in extras: advances[base + k] === null || extras[k] === null || advances[base + k].length <= extras[k].length
+ *  @ensures result.length === advances.length
+ *  @ensures forall i in advances: advances[i] === null || result[i] === null || advances[i].length <= result[i].length */
+function alignSingleExtras(advances: (number[] | null)[], extras: (number[] | null)[], base: number): Effects<{}, Dense<(number[] | null)[]>> {
+  const res: Dense<(number[] | null)[]> = new Array<number[] | null>(advances.length).fill(null)
+  /** @invariant safeInteger(k) && safeInteger(base) && base === 0 && 0 <= k && k <= advances.length && advances.length === extras.length && res.length === advances.length
+   *  @invariant forall j in extras: advances[base + j] === null || extras[j] === null || advances[base + j].length <= extras[j].length
+   *  @invariant forall i in advances: advances[i] === null || res[i] === null || advances[i].length <= res[i].length */
+  for (let k = 0; k < advances.length; k++) {
+    const idx = base + k
+    res[idx] = extras[k] ?? null
+  }
+  return res
+}
+
+// REFACTOR (dense-write): pre-extend paragraph widths with push(0) so loop writes are in-bounds overwrites
+/** @requires safeInteger(_base) && safeInteger(count) && 0 <= _base && 0 <= count && arr.length === _base
+ *  @ensures arr.length - _base === count */
+function extendZeros(arr: Dense<number[]>, _base: number, count: number): Effects<{ "arr[*]": "extend" }, void> {
+  /** @invariant safeInteger(k) && safeInteger(_base) && safeInteger(count) && 0 <= k && k <= count && arr.length - _base === k */
+  for (let k = 0; k < count; k++) arr.push(0)
+}
+
+// REFACTOR (cfg-scaling): nested loop in measureAnalysisInto explodes CFG verification past 60s
+function sumExtraSpacings(extraSpacings: readonly number[], letterSpacing: number): Modifies<{}, number> {
+  let sum = 0
+  for (let k = 0; k < extraSpacings.length; k++) sum += extraSpacings[k]! * letterSpacing
+  return sum
+}
+
+// REFACTOR (cfg-scaling): extracted from measureAnalysisInto's loop to avoid nested loops and branch merges blowing past 60s
+/** @requires 1 <= advances.length
+ *  @requires extraSpacings === null || extraSpacings.length <= advances.length
+ *  @requires unspaced === null || advances.length === _graphemeCount
+ *  @requires unspaced === null || forall k in unspaced: safeInteger(unspaced[k]) && 0 <= unspaced[k] && unspaced[k] < _graphemeCount
+ *  @ensures result.length === advances.length */
+function adjustFitAdvances(
+  advances: Dense<number[]>,
+  followingSpaceKerning: number,
+  extraSpacings: readonly number[] | null,
+  unspaced: Dense<number[]> | null,
+  _graphemeCount: SafeInt,
+  letterSpacing: number,
+): Effects<{}, Dense<number[]>> {
+  if (unspaced === null || unspaced.length === 0) {
+    if (followingSpaceKerning === 0 && (letterSpacing === 0 || extraSpacings === null || extraSpacings.length === 0)) return advances
+    const copy = advances.slice()
+    if (followingSpaceKerning !== 0) {
+      const idx = copy.length - 1
+      copy[idx] = copy[idx]! + followingSpaceKerning
+    }
+    if (letterSpacing !== 0 && extraSpacings !== null && extraSpacings.length !== 0) {
+      const es = extraSpacings
+      /** @invariant safeInteger(k) && 0 <= k && copy.length === advances.length && es.length <= advances.length */
+      for (let k = 0; k < es.length; k++) {
+        copy[k] = copy[k]! + es[k]! * letterSpacing
+      }
+    }
+    return copy
+  }
+  const u = unspaced
+  const copy = advances.slice()
+  if (followingSpaceKerning !== 0) {
+    const idx = copy.length - 1
+    copy[idx] = copy[idx]! + followingSpaceKerning
+  }
+  if (letterSpacing !== 0 && extraSpacings !== null && extraSpacings.length !== 0) {
+    const es = extraSpacings
+    /** @invariant safeInteger(k) && 0 <= k && copy.length === advances.length && copy !== u && advances.length === _graphemeCount && es.length <= advances.length
+     *  @invariant forall j in u: safeInteger(u[j]) && 0 <= u[j] && u[j] < _graphemeCount */
+    for (let k = 0; k < es.length; k++) {
+      copy[k] = copy[k]! + es[k]! * letterSpacing
+    }
+  }
+  /** @invariant safeInteger(k) && 0 <= k && copy.length === advances.length && copy !== u && advances.length === _graphemeCount
+   *  @invariant forall j in u: safeInteger(u[j]) && 0 <= u[j] && u[j] < _graphemeCount */
+  for (let k = 0; k < u.length; k++) {
+    const idx = u[k]!
+    copy[idx] = copy[idx]! - letterSpacing
+  }
+  return copy
 }
 
 // A text segment's width as measured: alone, or together with the following space less
 // that space, plus the item's kerning with a space that follows zero-width breaks. Apart
 // from measureAnalysis()'s loop, whose code JavaScriptCore otherwise never optimizes fully
 // on CJK text (RESEARCH.md, Keeping Work Bounded).
-function getTextSegmentWidth(text: string, textMetrics: SegmentMetrics, measurement: FontMeasurement, emojiCorrection: number, followingSpaceWidth: number, followingSpaceKerning: number): number {
+function getTextSegmentWidth(text: string, textMetrics: SegmentMetrics, measurement: FontMeasurement, emojiCorrection: number, followingSpaceWidth: number, followingSpaceKerning: number): Effects<{ fields: "any"; "@state": "any" }, number> {
   return getCorrectedSegmentWidth(text, textMetrics, measurement, emojiCorrection) - followingSpaceWidth + followingSpaceKerning
 }
 
@@ -349,12 +514,34 @@ function getTextSegmentWidth(text: string, textMetrics: SegmentMetrics, measurem
 // copy of its part of the analysis and no lists of its own to copy from. The handle returned
 // holds those lists; what else it holds is the measured segments' alone, each list from the
 // first of them.
+/**
+ * @requires safeInteger(from) && 0 <= from && from <= to && safeInteger(to) && to <= analysis.flags.length && to <= analysis.starts.length && to <= analysis.texts.length
+ * @requires safeInteger(base) && 0 <= base && base <= 4294967295
+ * @requires paragraph !== null || base === 0
+ * @requires segments === null || segments.length === 0
+ * @requires paragraph === null || paragraph.widths !== paragraph.breakableFitAdvances && paragraph.widths !== analysis.flags && paragraph.widths !== analysis.starts && paragraph.breakableFitAdvances !== analysis.texts
+ * @requires paragraph === null || segments === null || paragraph.widths !== segments && paragraph.breakableFitAdvances !== segments
+ * @requires paragraph === null || paragraph.widths.length === base && paragraph.breakableFitAdvances.length === base
+ * @requires paragraph === null || forall i in paragraph.breakableFitAdvances: paragraph.breakableFitAdvances[i] === null || 1 <= paragraph.breakableFitAdvances[i].length
+ * @ensures paragraph !== null || result.segmentFlags.length === result.widths.length
+ * @ensures result.breakableFitAdvances.length === result.widths.length
+ * @ensures paragraph !== null || result.widths.length === to - from
+ * @ensures paragraph === null || result.widths.length - base === to - from
+ * @ensures result.lineStartExtras === null || to - from <= result.lineStartExtras.length
+ * @ensures result.lineEndTrims === null || to - from <= result.lineEndTrims.length
+ * @ensures result.overflowLineEndTrims === null || to - from <= result.overflowLineEndTrims.length
+ * @ensures result.breakableLineStartExtras === null || to - from <= result.breakableLineStartExtras.length
+ * @ensures result.discretionaryHyphenContexts === null || to - from <= result.discretionaryHyphenContexts.length
+ * @ensures forall i in result.breakableFitAdvances: result.breakableFitAdvances[i] === null || 1 <= result.breakableFitAdvances[i].length
+ * @ensures paragraph !== null || result.breakableLineStartExtras === null || forall i in result.breakableFitAdvances: result.breakableFitAdvances[i] === null || result.breakableLineStartExtras[i] === null || result.breakableFitAdvances[i].length <= result.breakableLineStartExtras[i].length
+ */
 export function measureAnalysis(
   analysis: TextAnalysis,
   from: number,
   to: number,
   font: string,
-  includeSegments: boolean,
+  // Where each measured segment's text goes, or null.
+  segments: string[] | null,
   letterSpacing: number,
   engineProfile: EngineProfile,
   language: string | null,
@@ -363,27 +550,114 @@ export function measureAnalysis(
   overflowBreaks: boolean,
   // The paragraph's lists for a rich-inline item, null for a text.
   paragraph: ParagraphLists | null,
-): (PreparedText & PreparedLineBreakData) | (PreparedText & PreparedSegments) {
+  // Where the first measured segment goes in the lists (0 for a text, paragraph.widths.length for an item).
+  // REFACTOR (loop-shape): split single-text vs paragraph-item entrypoints and pass base explicitly so loop invariants link widths/breakableFitAdvances to base
+  base: number,
+): Effects<{ "paragraph.widths[*]": "extend"; "paragraph.widths[#]": "any"; "paragraph.breakableFitAdvances[*]": "extend"; "segments[*]": "extend"; fields: "any"; views: "grow"; "@state": "any" }, MeasuredSegments> {
+  if (paragraph === null) {
+    const widths: Dense<number[]> = zeros(to - from)
+    const segmentFlags: Uint8Array = new Uint8Array(to - from)
+    const breakableFitAdvances: Dense<(number[] | null)[]> = []
+    const res = measureAnalysisInto(analysis, from, to, font, segments, letterSpacing, engineProfile, language, overflowBreaks, widths, segmentFlags, breakableFitAdvances, base)
+    const lineStartExtras = res.lineStartExtras
+    const lineEndTrims = res.lineEndTrims
+    const overflowLineEndTrims = res.overflowLineEndTrims
+    const discretionaryHyphenContexts = res.discretionaryHyphenContexts
+    const resExtras = res.breakableLineStartExtras
+    const breakableLineStartExtras = resExtras !== null ? alignSingleExtras(breakableFitAdvances, resExtras, base) : null
+    const prepared: MeasuredSegments = {
+      widths,
+      segmentFlags,
+      simpleLineWalkFastPath: res.simpleLineWalkFastPath,
+      simpleLineCountFastPath: res.simpleLineCountFastPath,
+      breakableFitAdvances,
+      letterSpacing: res.letterSpacing,
+      discretionaryHyphenWidth: res.discretionaryHyphenWidth,
+      discretionaryHyphenContexts,
+      breakableLineStartExtras,
+      lineStartExtras,
+      lineEndTrims,
+      overflowLineEndTrims,
+      tabStopAdvance: res.tabStopAdvance,
+      minimumTabAdvance: res.minimumTabAdvance,
+    }
+    return prepared
+  }
+  extendZeros(paragraph.widths, base, to - from)
+  return measureAnalysisInto(analysis, from, to, font, segments, letterSpacing, engineProfile, language, overflowBreaks, paragraph.widths, paragraph.segmentFlags, paragraph.breakableFitAdvances, base)
+}
+
+/**
+ * @requires safeInteger(from) && 0 <= from && from <= to && safeInteger(to) && to <= analysis.flags.length && to <= analysis.starts.length && to <= analysis.texts.length
+ * @requires safeInteger(base) && 0 <= base && base <= 4294967295
+ * @requires widths !== breakableFitAdvances && widths !== analysis.flags && widths !== analysis.starts && breakableFitAdvances !== analysis.texts
+ * @requires widths.length === base && breakableFitAdvances.length === base
+ * @requires forall i in breakableFitAdvances: breakableFitAdvances[i] === null || 1 <= breakableFitAdvances[i].length
+ * @ensures widths.length - base === to - from && breakableFitAdvances.length === widths.length
+ * @ensures result.lineStartExtras === null || to - from <= result.lineStartExtras.length
+ * @ensures result.lineEndTrims === null || to - from <= result.lineEndTrims.length
+ * @ensures result.overflowLineEndTrims === null || to - from <= result.overflowLineEndTrims.length
+ * @ensures result.breakableLineStartExtras === null || result.breakableLineStartExtras.length === to - from
+ * @ensures result.discretionaryHyphenContexts === null || to - from <= result.discretionaryHyphenContexts.length
+ * @ensures forall i in breakableFitAdvances: breakableFitAdvances[i] === null || 1 <= breakableFitAdvances[i].length
+ * @ensures result.breakableLineStartExtras === null || forall k in result.breakableLineStartExtras: breakableFitAdvances[base + k] === null || result.breakableLineStartExtras[k] === null || breakableFitAdvances[base + k].length <= result.breakableLineStartExtras[k].length
+ */
+export function measureParagraphAnalysis(
+  analysis: TextAnalysis,
+  from: number,
+  to: number,
+  font: string,
+  letterSpacing: number,
+  engineProfile: EngineProfile,
+  language: string | null,
+  widths: Dense<number[]>,
+  segmentFlags: Uint8Array,
+  breakableFitAdvances: Dense<(number[] | null)[]>,
+  base: number,
+): Effects<{ "widths[*]": "extend"; "widths[#]": "any"; "breakableFitAdvances[*]": "extend"; fields: "any"; views: "grow"; "@state": "any" }, MeasuredSegments> {
+  extendZeros(widths, base, to - from)
+  return measureAnalysisInto(analysis, from, to, font, null, letterSpacing, engineProfile, language, true, widths, segmentFlags, breakableFitAdvances, base)
+}
+
+/**
+ * @requires safeInteger(from) && 0 <= from && from <= to && safeInteger(to) && to <= analysis.flags.length && to <= analysis.starts.length && to <= analysis.texts.length
+ * @requires safeInteger(base) && 0 <= base && base <= 4294967295
+ * @requires segments === null || segments.length === 0
+ * @requires widths !== breakableFitAdvances && widths !== analysis.flags && widths !== analysis.starts && breakableFitAdvances !== analysis.texts
+ * @requires segments === null || widths !== segments && breakableFitAdvances !== segments
+ * @requires widths.length - base === to - from && breakableFitAdvances.length === base
+ * @requires forall i in breakableFitAdvances: breakableFitAdvances[i] === null || 1 <= breakableFitAdvances[i].length
+ * @ensures result.widths.length === widths.length && widths.length - base === to - from
+ * @ensures result.breakableFitAdvances.length === result.widths.length && breakableFitAdvances.length === widths.length
+ * @ensures result.lineStartExtras === null || to - from <= result.lineStartExtras.length
+ * @ensures result.lineEndTrims === null || to - from <= result.lineEndTrims.length
+ * @ensures result.overflowLineEndTrims === null || to - from <= result.overflowLineEndTrims.length
+ * @ensures result.breakableLineStartExtras === null || result.breakableLineStartExtras.length === to - from
+ * @ensures result.discretionaryHyphenContexts === null || to - from <= result.discretionaryHyphenContexts.length
+ * @ensures forall i in result.breakableFitAdvances: result.breakableFitAdvances[i] === null || 1 <= result.breakableFitAdvances[i].length
+ * @ensures forall i in breakableFitAdvances: breakableFitAdvances[i] === null || 1 <= breakableFitAdvances[i].length
+ * @ensures result.breakableLineStartExtras === null || forall k in result.breakableLineStartExtras: breakableFitAdvances[base + k] === null || result.breakableLineStartExtras[k] === null || breakableFitAdvances[base + k].length <= result.breakableLineStartExtras[k].length
+ */
+function measureAnalysisInto(
+  analysis: TextAnalysis,
+  from: number,
+  to: number,
+  font: string,
+  segments: string[] | null,
+  letterSpacing: number,
+  engineProfile: EngineProfile,
+  language: string | null,
+  overflowBreaks: boolean,
+  widths: Dense<number[]>,
+  segmentFlags: Uint8Array,
+  breakableFitAdvances: Dense<(number[] | null)[]>,
+  base: number,
+): Effects<{ "widths[*]": "extend"; "widths[#]": "any"; "breakableFitAdvances[*]": "extend"; "segments[*]": "extend"; fields: "any"; views: "grow"; "@state": "any" }, MeasuredSegments> {
   const { normalized, texts, starts, flags } = analysis
   // The measured text and where it starts in the analysis's: what is asked of the whole text
   // is asked of it, and places in it count from its start.
-  const ownStart = from === 0 ? 0 : starts[from]!
-  const own = from === 0 && to === flags.length ? normalized : to === from + 1 ? texts[from]! : normalized.slice(ownStart, to < flags.length ? starts[to]! : normalized.length)
-  // A text's lists are made here, where they are filled, and not by its caller: V8 types a
-  // list by what the `[]` that made it has seen, and with every caller making them, in a loop
-  // that pushed, Chrome prepared long texts 5-11% slower and Firefox walked CJK lines 12%
-  // slower. A paragraph's lists are its caller's, and the measuring loop below stores by index
-  // for them. With those stores a text's lists made by its caller weren't timed, so whether
-  // they still have to be made here isn't known (RESEARCH.md, Keeping Work Bounded, JavaScript
-  // Engines, under A list made where it is filled).
-  const widths: number[] = paragraph === null ? [] : paragraph.widths
-  // An engine's scan makes one prepared segment per analysis segment, whose flags the
-  // walkers, layout()'s count and rich-inline layout read where the scan gives no break.
-  const segmentFlags = paragraph === null ? new Uint8Array(to - from) : paragraph.segmentFlags
-  const breakableFitAdvances: (number[] | null)[] = paragraph === null ? [] : paragraph.breakableFitAdvances
-  const segments = includeSegments ? [] as string[] : null
-  // Where the first measured segment goes in the lists.
-  const base = widths.length
+  const ownStart = from === 0 || from === to ? 0 : starts[from]!
+  const own = from === to ? '' : from === 0 && to === flags.length ? normalized : to === from + 1 ? texts[from]! : normalized.slice(ownStart, to < flags.length ? starts[to]! : normalized.length)
   const hasLetterSpacing = letterSpacing !== 0
   const fontMeasurement = getFontMeasurement(font, language, hasLetterSpacing)
   const emojiCorrection = textMayContainEmoji(own) ? getEmojiCorrection(font, fontMeasurement) : 0
@@ -415,7 +689,8 @@ export function measureAnalysis(
   // right-to-left letter or an explicit bidi control takes none.
   let fontSpaceKerning = engineProfile.kernsAcrossCanvasWords && own.includes(' ') ? getFontSpaceKerning(fontMeasurement) : null
   if (fontSpaceKerning !== null && mixedDirectionRe.test(own)) fontSpaceKerning = null
-  const scriptRuns: ScriptRuns = { read: 0, scripts: ANY_SCRIPT, openBrackets: [] }
+  resetScriptRuns()
+  const useUnspacedRuns = engineProfile.unspacedCursive === 'run'
   // What the word before a space adds to that space, the next segment.
   let spaceShare = 0
 
@@ -426,8 +701,8 @@ export function measureAnalysis(
   // the scan breaks at every segment boundary, and layout() counts it with the
   // simple stepper where it doesn't (countPreparedLines).
   let simpleKinds = !hasLetterSpacing
-  let breakableLineStartExtras: (number[] | null)[] | null = null
-  let discretionaryHyphenContexts: number[] | null = null
+  let breakableLineStartExtras: Dense<(number[] | null)[]> | null = null
+  let discretionaryHyphenContexts: Dense<number[]> | null = null
   let previousJoinablePiece: string | null = null
   let previousJoinableMetrics: SegmentMetrics | null = null
   // WebKit's return from an unfit hyphen fits each side as measured alone (getJoinedNarrowing).
@@ -441,14 +716,29 @@ export function measureAnalysis(
   // they cost about 1% of preparing a text again in Safari 27, 1.9% at most in one run
   // (RESEARCH.md, Keeping Work Bounded, JavaScript Engines, under A list made where it is
   // filled; Decisions Log, 2026-10-09, a paragraph's lists).
-  for (let mi = from, at = base; mi < to; mi++, at++) {
+  // REFACTOR (loop-shape): 0-based counter s = mi - from so post-loop derives breakableLineStartExtras.length === to - from
+  let s = 0
+  /**
+   * @invariant safeInteger(mi) && safeInteger(from) && safeInteger(to) && safeInteger(base) && safeInteger(at) && safeInteger(s) && 0 <= from && from <= mi && mi <= to && to <= flags.length && starts.length === flags.length && flags.length <= texts.length && 0 <= base && base <= 4294967295 && s === mi - from && at === base + s && widths.length === base + (to - from) && breakableFitAdvances.length === at && widths !== breakableFitAdvances && breakableFitAdvances !== texts
+   * @invariant discretionaryHyphenContexts === null || discretionaryHyphenContexts.length === to - from && widths !== discretionaryHyphenContexts && breakableFitAdvances !== discretionaryHyphenContexts
+   * @invariant discretionaryHyphenContexts === null || breakableLineStartExtras === null || breakableLineStartExtras !== discretionaryHyphenContexts
+   * @invariant segments === null || segments.length === s && widths !== segments && breakableFitAdvances !== segments
+   * @invariant segments === null || breakableLineStartExtras === null || breakableLineStartExtras !== segments
+   * @invariant breakableLineStartExtras === null || breakableLineStartExtras.length === s && breakableLineStartExtras !== breakableFitAdvances && breakableLineStartExtras !== widths && breakableLineStartExtras !== texts
+   * @invariant forall i in breakableFitAdvances: breakableFitAdvances[i] === null || 1 <= breakableFitAdvances[i].length
+   * @invariant breakableLineStartExtras === null || forall k in breakableLineStartExtras: breakableFitAdvances[base + k] === null || breakableLineStartExtras[k] === null || breakableFitAdvances[base + k].length <= breakableLineStartExtras[k].length
+   */
+  for (let mi = from, at = base; mi < to; mi++, at++, s++) {
     const text = texts[mi]!
     const segment = flags[mi]!
-    const kind = (segment & KIND_BITS) as SegmentKindCode
+    const kind = segment & KIND_BITS
     let width = 0
     // Graphemes that take letter spacing after them.
     let spacingGraphemeCount = 0
-    let fitAdvances: number[] | null = null
+    let fitTextMetrics: SegmentMetrics | null = null
+    let fitFollowingSpaceTail: string | null = null
+    let fitFollowingSpaceKerning = 0
+    let checkCursive = false
     switch (kind) {
       case TEXT: {
         // A control the engine hides takes no advance, only letter spacing.
@@ -460,11 +750,10 @@ export function measureAnalysis(
         // so its kerned width costs no extra Canvas call, and other occurrences of the same
         // text measure it alone; with a zero-width tail, the item's kerning is added.
         const followingSpaceTail = engineProfile.measureTextWithFollowingSpace && hasSpace ? getFollowingSpaceTail(analysis, mi, to) : null
-        const measuredWithSpace = followingSpaceTail === ''
-        const textMetrics = measuredWithSpace ? getFollowingSpaceMetrics(text, fontMeasurement) : getSegmentMetrics(text, fontMeasurement)
+        const textMetrics = followingSpaceTail === '' ? getFollowingSpaceMetrics(text, fontMeasurement) : getSegmentMetrics(text, fontMeasurement)
         previousJoinablePiece = text
         previousJoinableMetrics = textMetrics
-        let followingSpaceKerning = followingSpaceTail === null || measuredWithSpace ? 0 : getTailKerning(text + followingSpaceTail, fontMeasurement, spaceWidth)
+        let followingSpaceKerning = followingSpaceTail === null || followingSpaceTail === '' ? 0 : getTailKerning(text + followingSpaceTail, fontMeasurement, spaceWidth)
         if (fontSpaceKerning !== null && textMetrics.spaceKerning !== noSpaceKerning) {
           const spaceBefore = mi > from && isSpaceKind(flags[mi - 1]! & KIND_BITS)
           const spaceAfter = mi + 1 < to && isSpaceKind(flags[mi + 1]! & KIND_BITS)
@@ -488,28 +777,26 @@ export function measureAnalysis(
             // which kerns with nothing.
             if (spaceBefore && kerning.before !== 0 &&
               !((flags[mi - 1]! & KIND_BITS) === PRESERVED_SPACE && (mi === from + 1 || (flags[mi - 2]! & KIND_BITS) === HARD_BREAK)) &&
-              spaceSharesScriptRun(scriptRuns, own, starts[mi]! - ownStart, starts[mi]! - ownStart + text.length)) {
+              spaceSharesScriptRun(own, starts[mi]! - ownStart, starts[mi]! - ownStart + text.length)) {
               widths[at - 1] = widths[at - 1]! + kerning.before
             }
           }
         }
-        width = getTextSegmentWidth(text, textMetrics, fontMeasurement, emojiCorrection, measuredWithSpace ? spaceWidth : 0, followingSpaceKerning)
+        width = getTextSegmentWidth(text, textMetrics, fontMeasurement, emojiCorrection, followingSpaceTail === '' ? spaceWidth : 0, followingSpaceKerning)
         // The walkers put a gap after every grapheme of a spaced segment, so a grapheme
         // the engine gives none takes one back from its advance, here and in the advances
         // a break inside the segment falls by, and one whose glyphs WebKit gives more or
         // fewer takes the difference (EngineProfile's letterSpacesGlyphs), in text of its
         // complex path.
-        let unspaced: number[] | null = null
-        let extraSpacings = noExtraSpacings
         if (hasLetterSpacing) {
-          spacingGraphemeCount = countRenderedSpacingGraphemes(text, kind, engineProfile.graphemeTable)
           if (cursiveSpacing) {
-            unspaced = getUnspacedGraphemes(own, starts[mi]! - ownStart, starts[mi]! - ownStart + text.length, engineProfile.graphemeTable, engineProfile.unspacedCursive === 'run' ? scriptRuns : null)
-            if (unspaced !== null) width -= unspaced.length * letterSpacing
+            checkCursive = true
+          } else {
+            spacingGraphemeCount = countRenderedSpacingGraphemes(text, kind, engineProfile.graphemeTable)
           }
           if (engineProfile.letterSpacesGlyphs) {
-            extraSpacings = textMetrics.extraSpacings ??= needsComplexTextPath(text) ? getExtraSpacings(text, fontMeasurement) : noExtraSpacings
-            for (let k = 0; k < extraSpacings.length; k++) width += extraSpacings[k]! * letterSpacing
+            const extraSpacings = textMetrics.extraSpacings ??= needsComplexTextPath(text) ? getExtraSpacings(text, fontMeasurement) : noExtraSpacings
+            width += sumExtraSpacings(extraSpacings, letterSpacing)
           }
         }
         // Under break-word, Blink retries an overflowing line with a break allowed between
@@ -518,29 +805,9 @@ export function measureAnalysis(
         // so every text segment takes emergency grapheme breaks, unless it is one Gecko cluster
         // or an atomic item's.
         if (!overflowBreaks || (segment & ONE_CLUSTER) !== 0 || text.length === 1) break
-        const fitMode: BreakableFitMode = letterSpacing !== 0 ? 'segment-prefixes'
-          : numericRunRe.test(text) ? 'pair-context'
-          : textMetrics.width < engineProfile.prefixFitMinWidth ? 'sum-graphemes'
-          : engineProfile.cutWordFit
-        const fit = getSegmentFit(text, textMetrics, fontMeasurement, emojiCorrection, fitMode, measuredWithSpace ? spaceWidth : null)
-        fitAdvances = fit.advances
-        if (fitAdvances === null) break
-        // A difference from the advance, so it holds whatever the advances take below.
-        if (fit.lineStartExtras !== null) (breakableLineStartExtras ??= new Array<number[] | null>(to - from).fill(null))[mi - from] = fit.lineStartExtras
-        // The cached advances are shared by every occurrence of this text; only
-        // the final grapheme touches the following space.
-        if (followingSpaceKerning !== 0) {
-          fitAdvances = fitAdvances.slice()
-          fitAdvances[fitAdvances.length - 1] = fitAdvances[fitAdvances.length - 1]! + followingSpaceKerning
-        }
-        if (extraSpacings.length !== 0) {
-          fitAdvances = fitAdvances.slice()
-          for (let k = 0; k < extraSpacings.length; k++) fitAdvances[k] = fitAdvances[k]! + extraSpacings[k]! * letterSpacing
-        }
-        if (unspaced !== null) {
-          fitAdvances = fitAdvances.slice()
-          for (let k = 0; k < unspaced.length; k++) fitAdvances[unspaced[k]!] = fitAdvances[unspaced[k]!]! - letterSpacing
-        }
+        fitTextMetrics = textMetrics
+        fitFollowingSpaceTail = followingSpaceTail
+        fitFollowingSpaceKerning = followingSpaceKerning
         break
       }
       case SPACE:
@@ -570,14 +837,144 @@ export function measureAnalysis(
       case SOFT_HYPHEN:
       case ZERO_WIDTH_GLUE:
       case HARD_BREAK:
+      default:
         break
     }
     if (kind !== TEXT && kind !== SPACE && kind !== ZERO_WIDTH_BREAK) simpleKinds = false
     if (kind !== TEXT && kind !== SOFT_HYPHEN) previousJoinablePiece = null
-    segmentFlags[at] = (segment & ~ONE_CLUSTER) | (hasLetterSpacing && spacingGraphemeCount > 0 ? SPACED : 0)
-    widths[at] = addInternalLetterSpacing(width, spacingGraphemeCount, letterSpacing)
-    breakableFitAdvances[at] = fitAdvances
-    if (segments !== null) segments[mi - from] = text
+    // REFACTOR (dense-write): defer getSegmentFit out of switch and branch on breakableLineStartExtras === null so breakableFitAdvances.push and breakableLineStartExtras.push stay paired
+    let flagsByte: number
+    if (checkCursive) {
+      const segStart = starts[mi]! - ownStart
+      const cursive = getUnspacedGraphemes(own, segStart, segStart + text.length, text, engineProfile.graphemeTable, useUnspacedRuns)
+      const ends = cursive.ends
+      const count = cursive.count
+      const unspaced = cursive.unspaced
+      spacingGraphemeCount = count
+      if (unspaced.length !== 0) width -= unspaced.length * letterSpacing
+      flagsByte = (segment & ~ONE_CLUSTER) | (hasLetterSpacing && spacingGraphemeCount > 0 ? SPACED : 0)
+      segmentFlags[at] = flagsByte
+      if (fitTextMetrics !== null) {
+        const metrics = fitTextMetrics
+        const fitMode: BreakableFitMode = letterSpacing !== 0 ? 'segment-prefixes'
+          : numericRunRe.test(text) ? 'pair-context'
+          : metrics.width < engineProfile.prefixFitMinWidth ? 'sum-graphemes'
+          : engineProfile.cutWordFit
+        const cachedFit = getSegmentFit(text, metrics, fontMeasurement, emojiCorrection, fitMode, fitFollowingSpaceTail === '' ? spaceWidth : null, ends, count)
+        const origAdvances = cachedFit.advances
+        if (origAdvances !== null) {
+          const fitExtraSpacings = metrics.extraSpacings
+          // A difference from the advance, so it holds whatever the advances take below.
+          const startExtras = cachedFit.lineStartExtras
+          if (startExtras !== null) {
+            const fitAdvances = adjustFitAdvances(origAdvances, fitFollowingSpaceKerning, fitExtraSpacings, unspaced, count, letterSpacing)
+            widths[at] = addInternalLetterSpacing(width, spacingGraphemeCount, letterSpacing)
+            if (breakableLineStartExtras === null) {
+              breakableLineStartExtras = emptyExtrasFor(breakableFitAdvances, base, s)
+              breakableFitAdvances.push(fitAdvances)
+              breakableLineStartExtras.push(startExtras)
+            } else {
+              breakableFitAdvances.push(fitAdvances)
+              breakableLineStartExtras.push(startExtras)
+            }
+          } else {
+            const fitAdvances = adjustFitAdvances(origAdvances, fitFollowingSpaceKerning, fitExtraSpacings, unspaced, count, letterSpacing)
+            widths[at] = addInternalLetterSpacing(width, spacingGraphemeCount, letterSpacing)
+            if (breakableLineStartExtras === null) {
+              breakableFitAdvances.push(fitAdvances)
+            } else {
+              breakableFitAdvances.push(fitAdvances)
+              const noExtras: number[] | null = null
+              breakableLineStartExtras.push(noExtras)
+            }
+          }
+        } else {
+          widths[at] = addInternalLetterSpacing(width, spacingGraphemeCount, letterSpacing)
+          const noFit: number[] | null = null
+          if (breakableLineStartExtras === null) {
+            breakableFitAdvances.push(noFit)
+          } else {
+            breakableFitAdvances.push(noFit)
+            const noExtras: number[] | null = null
+            breakableLineStartExtras.push(noExtras)
+          }
+        }
+      } else {
+        widths[at] = addInternalLetterSpacing(width, spacingGraphemeCount, letterSpacing)
+        const noFit: number[] | null = null
+        if (breakableLineStartExtras === null) {
+          breakableFitAdvances.push(noFit)
+        } else {
+          breakableFitAdvances.push(noFit)
+          const noExtras: number[] | null = null
+          breakableLineStartExtras.push(noExtras)
+        }
+      }
+    } else {
+      flagsByte = (segment & ~ONE_CLUSTER) | (hasLetterSpacing && spacingGraphemeCount > 0 ? SPACED : 0)
+      segmentFlags[at] = flagsByte
+      widths[at] = addInternalLetterSpacing(width, spacingGraphemeCount, letterSpacing)
+      if (fitTextMetrics !== null) {
+        const metrics = fitTextMetrics
+        const fitMode: BreakableFitMode = letterSpacing !== 0 ? 'segment-prefixes'
+          : numericRunRe.test(text) ? 'pair-context'
+          : metrics.width < engineProfile.prefixFitMinWidth ? 'sum-graphemes'
+          : engineProfile.cutWordFit
+        const cachedFit = getSegmentFit(text, metrics, fontMeasurement, emojiCorrection, fitMode, fitFollowingSpaceTail === '' ? spaceWidth : null, null, 0)
+        const origAdvances = cachedFit.advances
+        if (origAdvances !== null) {
+          const fitExtraSpacings = metrics.extraSpacings
+          // A difference from the advance, so it holds whatever the advances take below.
+          const startExtras = cachedFit.lineStartExtras
+          if (startExtras !== null) {
+            const fitAdvances = adjustFitAdvances(origAdvances, fitFollowingSpaceKerning, fitExtraSpacings, null, 0, letterSpacing)
+            if (breakableLineStartExtras === null) {
+              breakableLineStartExtras = emptyExtrasFor(breakableFitAdvances, base, s)
+              breakableFitAdvances.push(fitAdvances)
+              breakableLineStartExtras.push(startExtras)
+            } else {
+              breakableFitAdvances.push(fitAdvances)
+              breakableLineStartExtras.push(startExtras)
+            }
+          } else {
+            const fitAdvances = adjustFitAdvances(origAdvances, fitFollowingSpaceKerning, fitExtraSpacings, null, 0, letterSpacing)
+            if (breakableLineStartExtras === null) {
+              breakableFitAdvances.push(fitAdvances)
+            } else {
+              breakableFitAdvances.push(fitAdvances)
+              const noExtras: number[] | null = null
+              breakableLineStartExtras.push(noExtras)
+            }
+          }
+        } else {
+          const noFit: number[] | null = null
+          if (breakableLineStartExtras === null) {
+            breakableFitAdvances.push(noFit)
+          } else {
+            breakableFitAdvances.push(noFit)
+            const noExtras: number[] | null = null
+            breakableLineStartExtras.push(noExtras)
+          }
+        }
+      } else {
+        const noFit: number[] | null = null
+        if (breakableLineStartExtras === null) {
+          breakableFitAdvances.push(noFit)
+        } else {
+          breakableFitAdvances.push(noFit)
+          const noExtras: number[] | null = null
+          breakableLineStartExtras.push(noExtras)
+        }
+      }
+    }
+    if (segments !== null) {
+      // REFACTOR (branch-split): split on breakableLineStartExtras === null so the verifier discharges breakableLineStartExtras !== segments across segments.push
+      if (breakableLineStartExtras === null) {
+        segments.push(text)
+      } else {
+        segments.push(text)
+      }
+    }
     // Contexts for every segment of soft hyphens, whatever its kind here, one that is glue
     // too, where the scan gives no break after it: a handle with contexts is one whose lines
     // return from an unfit hyphen, measured below. One that is a zero-width break is marked
@@ -585,13 +982,12 @@ export function measureAnalysis(
     // simple walkers take every zero-width break for a zero-width space.
     if (kind !== TEXT && text.charCodeAt(0) === 0xAD) {
       if (kind === ZERO_WIDTH_BREAK) {
-        segmentFlags[at] = segmentFlags[at]! | DROPPED
+        segmentFlags[at] = flagsByte | DROPPED
         simpleKinds = false
       }
-      discretionaryHyphenContexts ??= zeros(mi - from)
-      discretionaryHyphenContexts[mi - from] = returnFitsEachSideAlone ? 0 : getJoinedNarrowing(analysis, mi, to, previousJoinablePiece, previousJoinableMetrics, fontMeasurement, emojiCorrection, engineProfile.lineFitEpsilon)
-    } else if (discretionaryHyphenContexts !== null) {
-      discretionaryHyphenContexts[mi - from] = 0
+      // REFACTOR (dense-write): allocate full to - from zeros so discretionaryHyphenContexts writes are in-bounds overwrites
+      discretionaryHyphenContexts ??= zeros(to - from)
+      discretionaryHyphenContexts[s] = returnFitsEachSideAlone ? 0 : getJoinedNarrowing(analysis, mi, to, previousJoinablePiece, previousJoinableMetrics, fontMeasurement, emojiCorrection, engineProfile.lineFitEpsilon)
     }
   }
 
@@ -607,20 +1003,35 @@ export function measureAnalysis(
   if (engineProfile.hanKerning && textMayHanKern(own)) {
     hanKerning = getHanKerningTrims(fontMeasurement, analysis, from, to)
     const trims = hanKerning.widthTrims
-    if (trims !== null) for (let i = 0; i < trims.length; i++) widths[base + i] = widths[base + i]! - trims[i]!
+    if (trims !== null) {
+      /** @invariant safeInteger(from) && safeInteger(to) && safeInteger(base) && safeInteger(i) && 0 <= from && from <= to && to <= flags.length && starts.length === flags.length && flags.length <= texts.length && 0 <= base && base <= 4294967295 && 0 <= i && widths.length - base === to - from && breakableFitAdvances.length === widths.length && widths !== breakableFitAdvances
+       *  @invariant trims === null || i <= trims.length && trims.length <= to - from
+       *  @invariant hanKerning.lineStartExtras === null || to - from <= hanKerning.lineStartExtras.length
+       *  @invariant hanKerning.lineEndTrims === null || to - from <= hanKerning.lineEndTrims.length
+       *  @invariant hanKerning.overflowLineEndTrims === null || to - from <= hanKerning.overflowLineEndTrims.length
+       *  @invariant discretionaryHyphenContexts === null || to - from <= discretionaryHyphenContexts.length && discretionaryHyphenContexts !== widths
+       *  @invariant breakableLineStartExtras === null || breakableLineStartExtras.length === to - from && breakableLineStartExtras !== widths
+       *  @invariant forall j in breakableFitAdvances: breakableFitAdvances[j] === null || 1 <= breakableFitAdvances[j].length
+       *  @invariant breakableLineStartExtras === null || forall k in breakableLineStartExtras: breakableFitAdvances[base + k] === null || breakableLineStartExtras[k] === null || breakableFitAdvances[base + k].length <= breakableLineStartExtras[k].length */
+      for (let i = 0; i < trims.length; i++) {
+        widths[base + i] = widths[base + i]! - trims[i]!
+      }
+    }
   }
   // The loop above has measured every segment in the font, so text in a font that has measured
   // no kana, as in one that has answered that it kerns none, isn't looked through for kana.
+  // REFACTOR (effect-framing): read hanKerning fields before addKanaKerning (Effects<{ fields: "any" }>) to preserve their length bounds
   let lineStartExtras = hanKerning.lineStartExtras
+  let lineEndTrims = hanKerning.lineEndTrims
+  const overflowLineEndTrims = hanKerning.overflowLineEndTrims
   if (engineProfile.kernsAcrossCanvasWords && fontMeasurement.measuredKana && fontMeasurement.kanaKerning !== null && kanaPairRe.test(own)) {
     const kanaKerning = getFontKanaKerning(fontMeasurement)
     if (kanaKerning !== null) lineStartExtras = addKanaKerning(lineStartExtras, widths, base, analysis, from, to, fontMeasurement, kanaKerning)
   }
-  let lineEndTrims = hanKerning.lineEndTrims
   if (engineProfile.hangsIdeographicSpace && own.includes('\u3000')) {
     lineEndTrims = addIdeographicSpaceHangs(lineEndTrims, analysis, fontMeasurement, letterSpacing, discretionaryHyphenWidth, from, to)
   }
-  const prepared = {
+  const prepared: MeasuredSegments = {
     widths,
     segmentFlags,
     simpleLineWalkFastPath: simpleKinds && !analysis.hasUnbroken,
@@ -632,11 +1043,10 @@ export function measureAnalysis(
     breakableLineStartExtras,
     lineStartExtras,
     lineEndTrims,
-    overflowLineEndTrims: hanKerning.overflowLineEndTrims,
+    overflowLineEndTrims,
     tabStopAdvance,
     minimumTabAdvance,
-  } satisfies PreparedLineBreakData as unknown as PreparedText & PreparedSegments
-  if (segments !== null) prepared.segments = segments
+  }
   return prepared
 }
 
@@ -654,21 +1064,29 @@ export function measureAnalysis(
 // its kana takes the same in its advances (getSegmentFit). `widths` holds segments [from, to)
 // of the analysis from `base`, a rich-inline item's in its paragraph's, and `extras` holds
 // them from index 0; a kana that starts an item takes no kerning with the item before it.
-function addKanaKerning(extras: number[] | null, widths: number[], base: number, analysis: TextAnalysis, from: number, to: number, measurement: FontMeasurement, kernings: Float64Array): number[] | null {
+/** @requires safeInteger(from) && safeInteger(to) && safeInteger(base) && 0 <= from && from <= to && to <= analysis.flags.length && to <= analysis.starts.length && 0 <= base && base + (to - from) <= widths.length
+ *  @requires extras === null || to - from <= extras.length
+ *  @requires kernings.length === 36481
+ *  @ensures result === null || to - from <= result.length */
+function addKanaKerning(extras: Dense<number[]> | null, widths: Dense<number[]>, base: number, analysis: TextAnalysis, from: number, to: number, measurement: FontMeasurement, kernings: Float64Array): Effects<{ "extras[#]": "any"; "widths[#]": "any"; fields: "any"; views: "grow" }, Dense<number[]> | null> {
   const { normalized, starts, flags } = analysis
+  /** @invariant safeInteger(from) && safeInteger(to) && safeInteger(base) && safeInteger(i) && 0 <= from && from <= i && i <= to && to <= flags.length && starts.length === flags.length && 0 <= base && base + (to - from) <= widths.length
+   *  @invariant extras === null || to - from <= extras.length */
   for (let i = from; i < to; i++) {
     if ((flags[i]! & KIND_BITS) !== TEXT) continue
     const start = starts[i]!
     const end = i + 1 < flags.length ? starts[i + 1]! : normalized.length
-    const at = base + i - from
+    const at = base + (i - from)
+    /** @invariant safeInteger(from) && safeInteger(to) && safeInteger(base) && safeInteger(i) && safeInteger(at) && 0 <= from && from <= i && i < to && to <= flags.length && starts.length === flags.length && 0 <= base && base + (to - from) <= widths.length && at === base + (i - from)
+     *  @invariant extras === null || to - from <= extras.length */
     for (let k = i > from ? start : start + 1; k < end; k++) {
       const kerning = getKanaKerning(normalized, start, k, measurement, kernings)
       if (kerning === 0) continue
       if (k > start) {
         widths[at] = widths[at]! + kerning
-      } else if (kerning > 0) {
+      } else if (kerning > 0 && i > from) {
         widths[at - 1] = widths[at - 1]! + kerning
-      } else {
+      } else if (kerning < 0) {
         widths[at] = widths[at]! + kerning
         extras ??= zeros(to - from)
         extras[i - from] = extras[i - from]! - kerning
@@ -695,16 +1113,21 @@ function addKanaKerning(extras: number[] | null, widths: number[], base: number,
 // the next item starts with, as the engines hang it wherever a line ends; a text's run before
 // a ZWSP, a soft hyphen or a character no line starts with doesn't yet (ENGINE_FOLLOWUPS.md,
 // Line edges).
+/** @requires safeInteger(from) && safeInteger(to) && 0 <= from && from <= to && to <= analysis.flags.length && to <= analysis.starts.length
+ *  @requires trims === null || to - from <= trims.length
+ *  @ensures result === null || to - from <= result.length */
 function addIdeographicSpaceHangs(
-  trims: number[] | null,
+  trims: Dense<number[]> | null,
   analysis: TextAnalysis,
   measurement: FontMeasurement,
   letterSpacing: number,
   hyphenWidth: number,
   from: number,
   to: number,
-): number[] | null {
+): Effects<{ "trims[#]": "any"; fields: "any" }, Dense<number[]> | null> {
   const { normalized, starts, flags } = analysis
+  /** @invariant safeInteger(from) && safeInteger(to) && safeInteger(i) && 0 <= from && from <= i && i <= to && to <= flags.length && starts.length === flags.length
+   *  @invariant trims === null || to - from <= trims.length */
   for (let i = from; i < to; i++) {
     const end = i + 1 < flags.length ? starts[i + 1]! : normalized.length
     if ((flags[i]! & KIND_BITS) !== TEXT || normalized.charCodeAt(end - 1) !== 0x3000) continue

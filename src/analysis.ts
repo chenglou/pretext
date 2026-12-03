@@ -1,3 +1,4 @@
+import { failRange } from './checked.js'
 import { getGeckoLineBreaks, isDiscardable, isEastAsianSegmentBreak, isJapaneseOrChinese, isSpaceCombiningSequenceTail, isSpaceOrTabOrSegmentBreak } from './gecko-line-breaks.js'
 import { isBidiControl, type GraphemeTable } from './graphemes.js'
 import { BREAK, CLUSTER_START, FORCED_BREAK, ITEM_START, SOFT_HYPHEN_BREAK, getBlinkLineBreaks, getWebKitBreakBetweenItems, getWebKitLineBreaks } from './line-breaks.js'
@@ -56,10 +57,6 @@ export const ONE_CLUSTER = 0x80
 export const DROPPED = 0x80
 export type SegmentKindCode = typeof TEXT | typeof SPACE | typeof ZERO_WIDTH_BREAK | typeof SOFT_HYPHEN |
   typeof PRESERVED_SPACE | typeof TAB | typeof ZERO_WIDTH_GLUE | typeof CONTROL | typeof HARD_BREAK
-// Each kind's name by its code, as prepareWithSegments() gives them.
-export const SEGMENT_KINDS: readonly SegmentBreakKind[] = [
-  'text', 'space', 'zero-width-break', 'soft-hyphen', 'preserved-space', 'tab', 'zero-width-glue', 'control', 'hard-break',
-]
 
 // `spaceSources` holds, in the WebKit profile where normal white space collapsed, the source
 // unit each normalized unit starts from, such as the TAB or LF a space came from. Null otherwise.
@@ -69,12 +66,14 @@ export const SEGMENT_KINDS: readonly SegmentBreakKind[] = [
 // the spaces after one, RETURNABLE at the other segments of text with such a boundary, which
 // `hasUnbroken` tells, and ONE_CLUSTER where the scan has clusters of its own. A zero-width
 // space right after another is UNBROKEN too, which `hasUnbroken` leaves out.
+/** @invariant this.starts.length === this.flags.length && this.flags.length <= this.texts.length
+ *  @invariant this.spaceSources === null || this.spaceSources.length === this.normalized.length */
 export type TextAnalysis = {
-  normalized: string
-  spaceSources: Uint16Array | null
-  texts: string[]
-  starts: number[]
-  flags: number[]
+  /** @stable */ readonly normalized: string
+  /** @stable */ readonly spaceSources: Uint16Array | null
+  /** @stable */ readonly texts: Dense<string[]>
+  /** @stable */ readonly starts: Dense<number[]>
+  /** @stable */ readonly flags: Dense<number[]>
   hasUnbroken: boolean
 }
 
@@ -93,9 +92,9 @@ export type AnalysisProfile = {
 // each unit of its normalized text comes from. `items` holds the items themselves, whose own texts
 // WebKit's scan reads (getWebKitParagraphBreaks).
 export type ParagraphItems = {
-  items: readonly { text?: string }[]
-  starts: number[]
-  atomic: boolean[]
+  /** @stable */ readonly items: readonly { readonly text?: string }[]
+  /** @stable */ readonly starts: Dense<number[]>
+  /** @stable */ readonly atomic: Dense<boolean[]>
   ownSegmentBreaks: boolean
   sourceOffsets: Int32Array | null
 }
@@ -104,7 +103,7 @@ export type ParagraphItems = {
 const collapsibleWhitespaceRunRe = /[ \t\n\r\f]{2,}|[\t\n\r\f]/g
 const needsWhitespaceNormalizationRe = /[\t\n\r\f]| {2,}|^ | $/
 
-function isSegmentBreakRunSpace(code: number, scan: AnalysisProfile['lineBreakScan']): boolean {
+function isSegmentBreakRunSpace(code: number, scan: AnalysisProfile['lineBreakScan']): Effects<{}, boolean> {
   return code === 0x20 || code === 0x09 || code === 0x0A || (code === 0x0D && scan === 'blink')
 }
 
@@ -122,7 +121,7 @@ function isSegmentBreakRunSpace(code: number, scan: AnalysisProfile['lineBreakSc
 //   before a combining sequence tail. Text holding a ZWSP is 16-bit in Gecko.
 // Characters outside the run, such as FF, keep the ordinary collapse, or take no room in the
 // Gecko profile (analyzeText).
-export function removeSkippableSegmentBreaks(text: string, profile: AnalysisProfile, language: string | null = null): string {
+export function removeSkippableSegmentBreaks(text: string, profile: AnalysisProfile, language: string | null = null): Effects<{ "@state": "any" }, string> {
   const scan = profile.lineBreakScan
   if (scan === 'webkit' || !text.includes('\n')) return text
   const eastAsian = scan === 'gecko' && maybeEastAsianRe.test(text)
@@ -164,8 +163,11 @@ export function removeSkippableSegmentBreaks(text: string, profile: AnalysisProf
 // run reads through the bidi controls in it and after it (TransformText, nsTextFrameUtils.cpp:
 // 319-345), so there it is the first white space after the last character that is neither, and
 // the controls stay.
-function getTrailingCollapsibleStart(text: string, from: number, profile: AnalysisProfile): number {
-  let start = text.length
+/** @requires 0 <= from
+ * @ensures safeInteger(result) && 0 <= result && result <= text.length */
+function getTrailingCollapsibleStart(text: string, from: SafeInt, profile: AnalysisProfile): Effects<{}, number> {
+  let start: SafeInt = text.length
+  /** @invariant 0 <= start && start <= text.length */
   for (let i = text.length - 1; i >= from; i--) {
     const code = text.charCodeAt(i)
     if (isCollapsibleSpaceCode(code)) start = i
@@ -179,7 +181,7 @@ const maybeEastAsianRe = /[\u1100-\uFFFF]/
 
 // Normal white space after the segment break transformation: each run of SPACE, TAB, LF,
 // CR and FF becomes one space, or nothing at either end.
-function collapseWhitespaceNormal(text: string): string {
+function collapseWhitespaceNormal(text: string): Effects<{ "@state": "any" }, string> {
   if (!needsWhitespaceNormalizationRe.test(text)) return text
 
   let normalized = text.replace(collapsibleWhitespaceRunRe, ' ')
@@ -192,7 +194,7 @@ function collapseWhitespaceNormal(text: string): string {
   return normalized
 }
 
-function normalizeWhitespacePreWrap(text: string): string {
+function normalizeWhitespacePreWrap(text: string): Effects<{}, string> {
   if (!/[\r\f]/.test(text)) return text
   return text
     .replace(/\r\n/g, '\n')
@@ -201,7 +203,8 @@ function normalizeWhitespacePreWrap(text: string): string {
 
 const combiningMarkRe = /\p{M}/u
 
-function classifySegmentBreakCode(code: number, whiteSpace: WhiteSpaceMode, scan: AnalysisProfile['lineBreakScan']): SegmentKindCode {
+/** @ensures result >= 0 && result <= 15 */
+function classifySegmentBreakCode(code: number, whiteSpace: WhiteSpaceMode, scan: AnalysisProfile['lineBreakScan']): Effects<{}, SegmentKindCode> {
   if (whiteSpace === 'pre-wrap') {
     if (code === 0x20) return PRESERVED_SPACE
     if (code === 0x09) return TAB
@@ -223,7 +226,7 @@ function classifySegmentBreakCode(code: number, whiteSpace: WhiteSpaceMode, scan
   return TEXT
 }
 
-export function isCollapsibleSpaceCode(code: number): boolean {
+export function isCollapsibleSpaceCode(code: number): Effects<{}, boolean> {
   return code === 0x20 || code === 0x09 || code === 0x0A || code === 0x0D || code === 0x0C
 }
 
@@ -238,37 +241,60 @@ export function isCollapsibleSpaceCode(code: number): boolean {
 // paragraph, or after a lone CR the analysis took out, whose mark it took (RESEARCH.md,
 // Decisions Log, 2026-10-07).
 // Fills spaceSources, when given, in normal white space.
-function mapSourceLineBreaks(source: string, normalizedLength: number, sourceBreaks: Uint8Array, whiteSpace: WhiteSpaceMode, spaceSources: Uint16Array | null): Uint8Array {
+/** @requires safeInteger(i) && 0 <= i && i < source.length
+ *  @ensures safeInteger(result) && i < result && result <= source.length */
+function findCollapsibleRunEnd(source: string, i: number): Effects<{}, number> {
+  let end = i + 1
+  if (isCollapsibleSpaceCode(source.charCodeAt(i))) {
+    /** @invariant safeInteger(end) && safeInteger(i) && 0 <= i && i < end && end <= source.length */
+    while (end < source.length && isCollapsibleSpaceCode(source.charCodeAt(end))) end++
+  }
+  return end
+}
+
+/** @requires source.length < sourceBreaks.length
+ *  @ensures result.length === normalized.length + 1 */
+function mapSourceLineBreaks(source: string, normalized: string, sourceBreaks: Uint8Array, whiteSpace: WhiteSpaceMode, spaceSources: Uint16Array | null): Effects<{ "spaceSources[*]": "grow"; "spaceSources[#]": "any" }, Uint8Array> {
+  const normalizedLength = normalized.length
   const breaks = new Uint8Array(normalizedLength + 1)
   let normalizedIndex = 0
   if (whiteSpace === 'pre-wrap') {
+    /** @invariant safeInteger(i) && safeInteger(normalizedLength) && 0 <= i && i <= source.length && source.length < sourceBreaks.length && normalizedLength === normalized.length && breaks.length === normalized.length + 1 */
     for (let i = 0; i < source.length; i++, normalizedIndex++) {
       breaks[normalizedIndex] = sourceBreaks[i]!
-      if (source.charCodeAt(i) === 0x0D && source.charCodeAt(i + 1) === 0x0A) {
+      if (source.charCodeAt(i) === 0x0D && i + 1 < source.length && source.charCodeAt(i + 1) === 0x0A) {
         i++
-        if ((sourceBreaks[i]! & BREAK) !== 0) breaks[normalizedIndex] = sourceBreaks[i]!
+        const b = sourceBreaks[i]!
+        if ((b & BREAK) !== 0) breaks[normalizedIndex] = b
       }
     }
     breaks[normalizedLength] = sourceBreaks[source.length]!
     return breaks
   }
   let i = 0
+  /** @invariant safeInteger(i) && safeInteger(normalizedLength) && 0 <= i && i <= source.length && source.length < sourceBreaks.length && normalizedLength === normalized.length && breaks.length === normalized.length + 1 */
   while (i < source.length && isCollapsibleSpaceCode(source.charCodeAt(i))) i++
+  /** @invariant safeInteger(i) && safeInteger(normalizedLength) && 0 <= i && i <= source.length && source.length < sourceBreaks.length && normalizedLength === normalized.length && breaks.length === normalized.length + 1 */
   while (i < source.length) {
-    let end = i + 1
-    if (isCollapsibleSpaceCode(source.charCodeAt(i))) {
-      while (end < source.length && isCollapsibleSpaceCode(source.charCodeAt(end))) end++
-      if (end === source.length) break
+    const end = findCollapsibleRunEnd(source, i)
+    if (isCollapsibleSpaceCode(source.charCodeAt(i)) && end === source.length) {
+      const endBreak = sourceBreaks[i]!
+      breaks[normalizedLength] = (endBreak & BREAK) === 0 ? endBreak : endBreak & FORCED_BREAK
+      return breaks
     }
-    if ((sourceBreaks[i]! & BREAK) === 0 && breaks[normalizedIndex] === 0) breaks[normalizedIndex] = sourceBreaks[i]!
+    const bi = sourceBreaks[i]!
+    if ((bi & BREAK) === 0 && breaks[normalizedIndex] === 0) breaks[normalizedIndex] = bi
     if (spaceSources !== null) spaceSources[normalizedIndex] = source.charCodeAt(i)
     const start = i
+    /** @invariant safeInteger(i) && safeInteger(end) && safeInteger(normalizedLength) && 0 <= i && i <= end && end <= source.length && source.length < sourceBreaks.length && normalizedLength === normalized.length && breaks.length === normalized.length + 1 */
     for (; i < end; i++) {
-      if ((sourceBreaks[i]! & BREAK) !== 0) breaks[i === start ? normalizedIndex : normalizedIndex + 1] = sourceBreaks[i]!
+      const b = sourceBreaks[i]!
+      if ((b & BREAK) !== 0) breaks[i === start ? normalizedIndex : normalizedIndex + 1] = b
     }
     normalizedIndex++
   }
-  breaks[normalizedLength] = (sourceBreaks[i]! & BREAK) === 0 ? sourceBreaks[i]! : sourceBreaks[i]! & FORCED_BREAK
+  const endBreak = sourceBreaks[source.length]!
+  breaks[normalizedLength] = (endBreak & BREAK) === 0 ? endBreak : endBreak & FORCED_BREAK
   return breaks
 }
 
@@ -277,13 +303,15 @@ function mapSourceLineBreaks(source: string, normalizedLength: number, sourceBre
 // without a hyphen, and Firefox, which drops soft hyphens from its text runs, has nothing there
 // (DROPPED). One with only soft hyphens before it on its chunk stays a soft hyphen: no line ends
 // at a chunk's start, and a line's start leaves either out.
-function classifySegmentUnit(normalized: string, breaks: Uint8Array, i: number, code: number, whiteSpace: WhiteSpaceMode, scan: AnalysisProfile['lineBreakScan']): SegmentKindCode {
+/** @requires safeInteger(i) && 0 <= i && i + 1 < breaks.length
+ *  @ensures result >= 0 && result <= 15 */
+function classifySegmentUnit(normalized: string, breaks: Uint8Array, i: number, code: number, whiteSpace: WhiteSpaceMode, scan: AnalysisProfile['lineBreakScan']): Effects<{}, SegmentKindCode> {
   if ((code === 0x2028 || code === 0x2029) && (breaks[i + 1]! & FORCED_BREAK) !== 0) return HARD_BREAK
   if (code === 0x00AD && (breaks[i + 1]! & SOFT_HYPHEN_BREAK) !== 0 && followsChunkContent(normalized, i)) return ZERO_WIDTH_BREAK
   return classifySegmentBreakCode(code, whiteSpace, scan)
 }
 
-function followsChunkContent(normalized: string, i: number): boolean {
+function followsChunkContent(normalized: string, i: number): Effects<{}, boolean> {
   let j = i - 1
   while (j >= 0 && normalized.charCodeAt(j) === 0x00AD) j--
   return j >= 0 && normalized.charCodeAt(j) !== 0x0A
@@ -291,14 +319,14 @@ function followsChunkContent(normalized: string, i: number): boolean {
 
 // Characters of these kinds share a segment when no break falls between them. Each
 // tab, hard break, ZWSP and NEL control stays its own segment.
-function gathersKind(kind: number): boolean {
+function gathersKind(kind: number): Effects<{}, boolean> {
   return kind === TEXT || kind === SPACE || kind === PRESERVED_SPACE || kind === SOFT_HYPHEN
 }
 
 // A control character that stays its own text segment, measured alone: the C0 and C1
 // controls that white-space normalization leaves as text, and the line and paragraph
 // separators where they don't end a line.
-function isControlSegmentCode(code: number): boolean {
+function isControlSegmentCode(code: number): Effects<{}, boolean> {
   return code < 0x20 || (code >= 0x7F && code <= 0x9F) || code === 0x2028 || code === 0x2029
 }
 
@@ -331,18 +359,27 @@ function isControlSegmentCode(code: number): boolean {
 // A run of them ends where an item of a rich-inline paragraph starts inside it, and an item that
 // starts with one starts a text segment with the text after it, as a chunk does, after the break
 // the scan gives at the run, so its fragments keep the controls it starts with.
-function segmentAtLineBreaks(normalized: string, spaceSources: Uint16Array | null, breaks: Uint8Array, whiteSpace: WhiteSpaceMode, scan: AnalysisProfile['lineBreakScan'], hangTabs: boolean, dropsBidiControl: boolean): TextAnalysis {
+/** @requires normalized.length < breaks.length
+ *  @requires 0 <= sourceOffsets.length
+ *  @requires spaceSources === null || spaceSources.length === normalized.length
+ *  @ensures result.texts.length === result.flags.length && result.starts.length === result.flags.length
+ *  @ensures result.normalized.length === normalized.length
+ *  @ensures result.sourceOffsets.length === sourceOffsets.length
+ *  @ensures forall k in result.starts: safeInteger(result.starts[k]) && 0 <= result.starts[k] && k <= result.starts[k] && result.starts[k] < result.normalized.length */
+function segmentAtLineBreaks(normalized: string, spaceSources: Uint16Array | null, breaks: Uint8Array, whiteSpace: WhiteSpaceMode, scan: AnalysisProfile['lineBreakScan'], hangTabs: boolean, dropsBidiControl: boolean, sourceOffsets: Int32Array): Effects<{ "breaks[*]": "grow"; "breaks[#]": "any" }, TextAnalysisWithOffsets> {
   const oneCluster = scan === 'gecko' ? ONE_CLUSTER : 0
-  const starts: number[] = []
+  const starts: Dense<number[]> = []
   // A plain array, which measurement copies into the prepared handle's bytes: a Uint8Array for
   // each text slowed short texts' preparation (RESEARCH.md, Keeping Work Bounded).
-  const flags: number[] = []
+  const flags: Dense<number[]> = []
   let lastAlone = false
   let markRun = false
   // Where the last run of what the text run drops, handled at its start, ends.
   let droppedEnd = -1
   // The last segment's kind, -1 before the first unit, which starts one.
-  let lastKind = -1
+  let lastKind: SafeInt = -1
+  /** @invariant safeInteger(i) && 0 <= i && starts.length === flags.length && lastKind < 16 * flags.length && starts !== flags && starts.length <= i
+   *  @invariant forall k in starts: safeInteger(starts[k]) && 0 <= starts[k] && k <= starts[k] && starts[k] < normalized.length */
   for (let i = 0; i < normalized.length; i++) {
     const code = normalized.charCodeAt(i)
     if (dropsBidiControl && i < droppedEnd) continue
@@ -350,15 +387,18 @@ function segmentAtLineBreaks(normalized: string, spaceSources: Uint16Array | nul
       // The run of what the text run drops from here, and where its last bidi control ends.
       let j = i
       let controlEnd = -1
+      /** @invariant safeInteger(j) && 0 <= j && j <= normalized.length */
       for (; j < normalized.length && isDiscardable(normalized.charCodeAt(j), false) && (j === i || (breaks[j]! & ITEM_START) === 0); j++) if (isBidiControl(normalized.charCodeAt(j))) controlEnd = j + 1
       if (controlEnd > 0) {
-        const startsItem = lastKind >= 0 && lastKind !== HARD_BREAK && (breaks[i]! & ITEM_START) !== 0
+        const bi = breaks[i]!
+        const startsItem = lastKind >= 0 && lastKind !== HARD_BREAK && (bi & ITEM_START) !== 0
         const chunkStart = lastKind < 0 || lastKind === HARD_BREAK || startsItem
         if (chunkStart) {
           const endsChunk = j === normalized.length || classifySegmentUnit(normalized, breaks, j, normalized.charCodeAt(j), whiteSpace, scan) === HARD_BREAK
           if (!endsChunk) {
-            if (startsItem) breaks[i] = breaks[i]! | (breaks[j]! & BREAK)
-            breaks[j] = breaks[j]! & ~(BREAK | SOFT_HYPHEN_BREAK)
+            const bj = breaks[j]!
+            if (startsItem) breaks[i] = bi | (bj & BREAK)
+            breaks[j] = bj & ~(BREAK | SOFT_HYPHEN_BREAK)
           }
           droppedEnd = j
           if (endsChunk && lastKind >= 0) continue
@@ -377,15 +417,16 @@ function segmentAtLineBreaks(normalized: string, spaceSources: Uint16Array | nul
     }
     const kind = classifySegmentUnit(normalized, breaks, i, code, whiteSpace, scan)
     const alone = kind === TEXT && isControlSegmentCode(code)
-    const unbroken = (breaks[i]! & BREAK) === 0
+    const bi = breaks[i]!
+    const unbroken = (bi & BREAK) === 0
     if (
-      (breaks[i]! & (BREAK | ITEM_START)) === 0 && !alone && !lastAlone && !(markRun && !combiningMarkRe.test(normalized[i]!)) &&
-      kind === lastKind && gathersKind(kind)
+      (bi & (BREAK | ITEM_START)) === 0 && !alone && !lastAlone && !(markRun && !combiningMarkRe.test(normalized.charAt(i))) &&
+      gathersKind(kind) && kind === lastKind
     ) {
-      if ((breaks[i]! & CLUSTER_START) !== 0) flags[flags.length - 1] = flags[flags.length - 1]! & ~ONE_CLUSTER
+      if ((bi & CLUSTER_START) !== 0) flags[flags.length - 1] = flags[flags.length - 1]! & ~ONE_CLUSTER
       continue
     }
-    markRun = unbroken && kind === TEXT && combiningMarkRe.test(normalized[i]!) &&
+    markRun = unbroken && kind === TEXT && combiningMarkRe.test(normalized.charAt(i)) &&
       (lastAlone || lastKind === ZERO_WIDTH_BREAK || lastKind === SOFT_HYPHEN || lastKind === CONTROL)
     starts.push(i)
     flags.push(kind | oneCluster)
@@ -411,8 +452,10 @@ function segmentAtLineBreaks(normalized: string, spaceSources: Uint16Array | nul
   // between the two, and none goes back to a break from it. A soft hyphen that is a
   // zero-width break (classifySegmentUnit) is left as it was.
   let hasUnbroken = false
-  const count = flags.length
-  for (let j = count - 2; j >= 0; j--) {
+  const count: SafeInt = flags.length
+  /** @invariant j + 2 <= count && count === flags.length && starts.length === flags.length && starts !== flags
+   *  @invariant forall k in starts: safeInteger(starts[k]) && 0 <= starts[k] && k <= starts[k] && starts[k] < normalized.length */
+  for (let j: SafeInt = count - 2; j >= 0; j--) {
     const kind = flags[j]! & KIND_BITS
     const next = flags[j + 1]! & KIND_BITS
     if ((breaks[starts[j + 1]!]! & BREAK) !== 0 || kind === HARD_BREAK) continue
@@ -427,35 +470,56 @@ function segmentAtLineBreaks(normalized: string, spaceSources: Uint16Array | nul
     flags[j + 1] = flags[j + 1]! | UNBROKEN
     hasUnbroken = true
   }
-  if (hasUnbroken) for (let j = 0; j < count; j++) if ((flags[j]! & UNBROKEN) === 0) flags[j] = flags[j]! | RETURNABLE
+  if (hasUnbroken) {
+    /** @invariant count === flags.length && starts.length === flags.length && starts !== flags
+     *  @invariant forall k in starts: safeInteger(starts[k]) && 0 <= starts[k] && k <= starts[k] && starts[k] < normalized.length */
+    for (let j = 0; j < count; j++) if ((flags[j]! & UNBROKEN) === 0) flags[j] = flags[j]! | RETURNABLE
+  }
   // Each segment's text, sliced once here for measurement and the neighbours it reads: sliced
   // where measurement reads it, Firefox's rich-inline preparation ran 11-19% slower (RESEARCH.md,
   // Keeping Work Bounded).
-  const texts: string[] = []
-  for (let j = 0; j < count; j++) texts.push(normalized.slice(starts[j], j + 1 < count ? starts[j + 1] : normalized.length))
-  return { normalized, spaceSources, texts, starts, flags, hasUnbroken }
+  const texts: Dense<string[]> = []
+  /** @invariant texts.length === j && count === flags.length && starts.length === flags.length && starts !== flags && texts !== starts && texts !== flags
+   *  @invariant forall k in starts: safeInteger(starts[k]) && 0 <= starts[k] && k <= starts[k] && starts[k] < normalized.length */
+  for (let j: SafeInt = 0; j < count; j++) texts.push(normalized.slice(starts[j], j + 1 < count ? starts[j + 1] : normalized.length))
+  return { normalized, spaceSources, texts, starts, flags, hasUnbroken, sourceOffsets }
 }
 
-export function analyzeText(
+const EMPTY_SOURCE_OFFSETS = new Int32Array(0)
+
+/** @invariant this.starts.length === this.flags.length && this.flags.length <= this.texts.length
+ *  @invariant this.spaceSources === null || this.spaceSources.length === this.normalized.length */
+type TextAnalysisWithOffsets = TextAnalysis & {
+  /** @stable */ readonly sourceOffsets: Int32Array
+}
+
+export type ParagraphAnalysis = TextAnalysisWithOffsets
+
+/** @ensures result.texts.length === result.flags.length && result.starts.length === result.flags.length
+ *  @ensures paragraph === null || result.sourceOffsets.length === result.normalized.length
+ *  @ensures forall k in result.starts: safeInteger(result.starts[k]) && 0 <= result.starts[k] && k <= result.starts[k] && result.starts[k] < result.normalized.length */
+function analyzeCore(
   text: string,
   profile: AnalysisProfile,
-  whiteSpace: WhiteSpaceMode = 'normal',
-  wordBreak: WordBreakMode = 'normal',
-  // Preparation's language (getPreparationLanguage), which picks Chrome's and WebKit's
-  // line tables, WebKit's quotation remap and Gecko's rule for newlines next to East
-  // Asian punctuation.
-  language: string | null = null,
-  // The items of the rich-inline paragraph whose text this is, else null.
-  paragraph: ParagraphItems | null = null,
-): TextAnalysis {
+  whiteSpace: WhiteSpaceMode,
+  wordBreak: WordBreakMode,
+  language: string | null,
+  paragraph: ParagraphItems | null,
+): Effects<{ "paragraph.sourceOffsets": "any"; views: "grow"; "@state": "any" }, TextAnalysisWithOffsets> {
   const preserve = whiteSpace === 'pre-wrap'
   // Where each of a paragraph's items starts in the source the engine scans.
-  const scanStarts: number[] | null = paragraph === null ? null : []
+  let scanStarts: Dense<number[]> | null = null
   // The source a text node's engine scans, after the segment break transformation.
-  let source = preserve ? text
-    : paragraph !== null && paragraph.ownSegmentBreaks ? removeItemsSkippableSegmentBreaks(text, paragraph.starts, profile, language, scanStarts!)
-    : removeSkippableSegmentBreaks(text, profile, language)
-  if (paragraph !== null && scanStarts!.length === 0) for (let k = 0; k < paragraph.starts.length; k++) scanStarts!.push(paragraph.starts[k]!)
+  let source: string
+  if (paragraph !== null) {
+    const freshStarts: Dense<number[]> = []
+    source = preserve ? text
+      : paragraph.ownSegmentBreaks ? removeItemsSkippableSegmentBreaks(text, paragraph.starts, profile, language, freshStarts)
+      : removeSkippableSegmentBreaks(text, profile, language)
+    scanStarts = freshStarts.length === 0 ? paragraph.starts.slice() : freshStarts
+  } else {
+    source = preserve ? text : removeSkippableSegmentBreaks(text, profile, language)
+  }
   let normalized = preserve ? normalizeWhitespacePreWrap(text) : collapseWhitespaceNormal(source)
   const keepAll = wordBreak === 'keep-all'
   let breaks: Uint8Array
@@ -505,12 +569,12 @@ export function analyzeText(
       // nsTextFrame.cpp:2248-2251, 2264-2268), so the text after one has no break of the scan's at
       // its start, where the scan finds one after the U+FFFC: a soft hyphen that starts that text
       // hyphenates there, and the break after the atomic item comes before it (markItemStarts).
-      if (paragraph !== null) {
-        for (let k = 0; k < paragraph.atomic.length; k++) {
+      if (paragraph !== null && scanStarts !== null) {
+        for (let k = 0; k < paragraph.atomic.length && k < scanStarts.length; k++) {
           if (!paragraph.atomic[k]) continue
-          let after = scanStarts![k]! + 1
+          let after = scanStarts[k]! + 1
           while (after < source.length && isDiscardable(source.charCodeAt(after), false)) after++
-          sourceBreaks[after] = sourceBreaks[after]! & ~SOFT_HYPHEN_BREAK
+          if (Number.isSafeInteger(after) && 0 <= after && after < sourceBreaks.length) sourceBreaks[after] = sourceBreaks[after]! & ~SOFT_HYPHEN_BREAK
         }
       }
       // Gecko's white-space run reads through the soft hyphens and bidi controls in it, which its
@@ -571,16 +635,60 @@ export function analyzeText(
       }
     }
     if (profile.lineBreakScan === 'webkit' && !preserve && source !== normalized) spaceSources = new Uint16Array(normalized.length)
-    breaks = source === normalized ? sourceBreaks : mapSourceLineBreaks(source, normalized.length, sourceBreaks, whiteSpace, spaceSources)
+    if (source === normalized) {
+      // invariant check (string-length): CR/leftOut removal only shrinks source, so sourceBreaks.length > normalized.length
+      if (sourceBreaks.length <= normalized.length) failRange('source break table shorter than normalized text')
+      breaks = sourceBreaks
+    } else {
+      // invariant check (string-length): CR/leftOut removal only shrinks source, so sourceBreaks.length > source.length
+      if (sourceBreaks.length <= source.length) failRange('source break table shorter than source text')
+      breaks = mapSourceLineBreaks(source, normalized, sourceBreaks, whiteSpace, spaceSources)
+    }
   }
-  if (paragraph !== null) markItemStarts(text, normalized, breaks, paragraph, profile.lineBreakScan)
-  return segmentAtLineBreaks(normalized, spaceSources, breaks, whiteSpace, profile.lineBreakScan, profile.hangTabs, dropsBidiControl)
+  const sourceOffsets = paragraph !== null
+    ? markItemStarts(text, normalized, breaks, paragraph, profile.lineBreakScan)
+    : EMPTY_SOURCE_OFFSETS.length === 0 ? EMPTY_SOURCE_OFFSETS : new Int32Array(0)
+  if (spaceSources !== null) {
+    // invariant check (guarded-fact-join): spaceSources is allocated with normalized.length, which the verifier drops across the branch join
+    if (spaceSources.length !== normalized.length) failRange('space source map length mismatch')
+    return segmentAtLineBreaks(normalized, spaceSources, breaks, whiteSpace, profile.lineBreakScan, profile.hangTabs, dropsBidiControl, sourceOffsets)
+  }
+  return segmentAtLineBreaks(normalized, null, breaks, whiteSpace, profile.lineBreakScan, profile.hangTabs, dropsBidiControl, sourceOffsets)
+}
+
+/** @ensures result.texts.length === result.flags.length && result.starts.length === result.flags.length */
+export function analyzeText(
+  text: string,
+  profile: AnalysisProfile,
+  whiteSpace: WhiteSpaceMode = 'normal',
+  wordBreak: WordBreakMode = 'normal',
+  // Preparation's language (getPreparationLanguage), which picks Chrome's and WebKit's
+  // line tables, WebKit's quotation remap and Gecko's rule for newlines next to East
+  // Asian punctuation.
+  language: string | null = null,
+  // The items of the rich-inline paragraph whose text this is, else null.
+  paragraph: ParagraphItems | null = null,
+): Effects<{ "paragraph.sourceOffsets": "any"; views: "grow"; "@state": "any" }, TextAnalysis> {
+  return analyzeCore(text, profile, whiteSpace, wordBreak, language, paragraph)
+}
+
+/** @ensures result.texts.length === result.flags.length && result.starts.length === result.flags.length
+ *  @ensures result.sourceOffsets.length === result.normalized.length */
+export function analyzeParagraph(
+  text: string,
+  profile: AnalysisProfile,
+  whiteSpace: WhiteSpaceMode,
+  wordBreak: WordBreakMode,
+  language: string | null,
+  paragraph: ParagraphItems,
+): Effects<{ "paragraph.sourceOffsets": "any"; views: "grow"; "@state": "any" }, ParagraphAnalysis> {
+  return analyzeCore(text, profile, whiteSpace, wordBreak, language, paragraph)
 }
 
 // A paragraph's text after each item's own segment break transformation, where the engine
 // transforms segment breaks in each text frame's text apart (ParagraphItems), and in
 // `resultStarts` where each item starts in it.
-function removeItemsSkippableSegmentBreaks(text: string, starts: number[], profile: AnalysisProfile, language: string | null, resultStarts: number[]): string {
+function removeItemsSkippableSegmentBreaks(text: string, starts: Dense<number[]>, profile: AnalysisProfile, language: string | null, resultStarts: Dense<number[]>): Effects<{ "resultStarts[*]": "extend"; "@state": "any" }, string> {
   if (profile.lineBreakScan === 'webkit' || !text.includes('\n')) return text
   let result = ''
   // Where the text that isn't in `result` yet starts. Only an item that holds a line feed can
@@ -622,7 +730,8 @@ function removeItemsSkippableSegmentBreaks(text: string, starts: number[], profi
 // with such a space starts at it. To Blink a CR is white space (Character::IsCollapsibleSpace,
 // platform/text/character.h:150-153), its run's first unit, and an FF is still a space in the
 // Blink and WebKit profiles.
-export function alignToSource(source: string, normalized: string, scan: AnalysisProfile['lineBreakScan']): Int32Array {
+/** @ensures result.length === normalized.length */
+export function alignToSource(source: string, normalized: string, scan: AnalysisProfile['lineBreakScan']): Effects<{}, Int32Array> {
   const offsets = new Int32Array(normalized.length)
   // The units no space comes from under `scan`, or -1.
   const cr = scan === 'blink' ? -1 : 0x0D
@@ -642,24 +751,73 @@ export function alignToSource(source: string, normalized: string, scan: Analysis
   return offsets
 }
 
+export type SegmentAlignResult = {
+  readonly pos: number
+  readonly start: number
+  readonly end: number
+  readonly units: Dense<number[]> | null
+}
+
+export function alignSegmentInSource(
+  source: string,
+  seg: string,
+  pos: number,
+  cr: number,
+  ff: number,
+): Effects<{}, SegmentAlignResult> {
+  let srcPos = pos
+  let srcStart = 0
+  let lastOffset = 0
+  let srcUnits: Dense<number[]> | null = null
+  const segLen = seg.length
+  for (let j = 0; j < segLen; j++) {
+    const unit = seg.charCodeAt(j)
+    while (srcPos < source.length) {
+      const code = source.charCodeAt(srcPos)
+      if (code === unit || (isCollapsibleSpaceCode(code) && (unit === 0x20 ? code !== cr && code !== ff : unit === 0x0A))) break
+      srcPos++
+    }
+    const at = srcPos++
+    if (unit === 0x0A && source.charCodeAt(srcPos - 1) === 0x0D && source.charCodeAt(srcPos) === 0x0A) srcPos++
+    if (j === 0) {
+      srcStart = at
+    } else if (srcUnits !== null) {
+      srcUnits.push(at)
+    } else if (at !== srcStart + j) {
+      const units: Dense<number[]> = []
+      for (let u = 0; u < j; u++) units.push(srcStart + u)
+      units.push(at)
+      srcUnits = units
+    }
+    lastOffset = at
+  }
+  return { pos: srcPos, start: srcStart, end: lastOffset + 1, units: srcUnits }
+}
+
 // Marks where each item of a paragraph starts in its normalized text (ITEM_START), at the first
 // unit that comes from the item or from one after it, and a break on both sides of an atomic item,
 // under keep-all too: Blink breaks after an atomic inline and before one (CanBreakAfterAtomicInline
 // and CanBreakAfter, line_breaker.cc:1168-1263 in core/layout/inline), WebKit finds a soft wrap
 // opportunity on either side of one (InlineFormattingUtils.cpp:445-449), and Gecko records a break
 // after one and breaks before one that doesn't fit (nsLineLayout.cpp:1057-1068, 1339-1340).
-function markItemStarts(text: string, normalized: string, breaks: Uint8Array, paragraph: ParagraphItems, scan: AnalysisProfile['lineBreakScan']): void {
+/** @requires normalized.length < breaks.length
+ *  @ensures result.length === normalized.length */
+function markItemStarts(text: string, normalized: string, breaks: Uint8Array, paragraph: ParagraphItems, scan: AnalysisProfile['lineBreakScan']): Effects<{ "paragraph.sourceOffsets": "any"; "breaks[*]": "grow"; "breaks[#]": "any" }, Int32Array> {
   const offsets = paragraph.sourceOffsets = alignToSource(text, normalized, scan)
   const { starts, atomic } = paragraph
+  /** @invariant safeInteger(j) && 0 <= j && j <= normalized.length && offsets.length === normalized.length */
   for (let k = 0, j = 0; k < starts.length; k++) {
+    /** @invariant safeInteger(j) && 0 <= j && j <= normalized.length && offsets.length === normalized.length */
     while (j < normalized.length && offsets[j]! < starts[k]!) j++
     if (j === normalized.length) break
-    breaks[j] = breaks[j]! | ITEM_START
+    const bj = breaks[j]!
+    breaks[j] = bj | ITEM_START
     if (atomic[k] && offsets[j] === starts[k]) {
-      breaks[j] = breaks[j]! | BREAK
+      breaks[j] = bj | ITEM_START | BREAK
       breaks[j + 1] = breaks[j + 1]! | BREAK | ITEM_START
     }
   }
+  return offsets
 }
 
 // Where a line may start in a paragraph's source, in WebKit: it finds breaks inside each inline
@@ -675,11 +833,16 @@ function markItemStarts(text: string, normalized: string, breaks: Uint8Array, pa
 // atomic item as one U+FFFC, which is never scanned (removeItemsSkippableSegmentBreaks leaves
 // WebKit's text alone), so a scan takes an item's own text and nothing is cut out of the source
 // before the scans.
-function getWebKitParagraphBreaks(source: string, paragraph: ParagraphItems, preserve: boolean, keepAll: boolean, language: string | null): Uint8Array {
+/** @ensures result.length === source.length + 1 */
+function getWebKitParagraphBreaks(source: string, paragraph: ParagraphItems, preserve: boolean, keepAll: boolean, language: string | null): Effects<{ "@state": "any" }, Uint8Array> {
   const { items, starts, atomic } = paragraph
+  const startsLen = starts.length
+  const itemsLen = items.length
+  const atomicLen = atomic.length
   const breaks = new Uint8Array(source.length + 1)
   let previous = -1
-  for (let k = 0; k < starts.length; k++) {
+  /** @invariant safeInteger(k) && safeInteger(previous) && safeInteger(startsLen) && safeInteger(itemsLen) && safeInteger(atomicLen) && -1 <= previous && previous < k && 0 <= k && k <= startsLen && k <= itemsLen && k <= atomicLen && startsLen === starts.length && itemsLen === items.length && atomicLen === atomic.length */
+  for (let k = 0; k < startsLen && k < itemsLen && k < atomicLen; k++) {
     const start = starts[k]!
     const end = k + 1 < starts.length ? starts[k + 1]! : source.length
     if (start === end) continue
@@ -688,13 +851,21 @@ function getWebKitParagraphBreaks(source: string, paragraph: ParagraphItems, pre
     // (getWebKitLineBreaks), so only those are scanned.
     const first = source.charCodeAt(start)
     if (end - start > 1 || first === 0x2028 || first === 0x2029) {
-      const itemBreaks = getWebKitLineBreaks(items[k]!.text!, preserve, keepAll, language)
-      for (let i = 1; i <= end - start; i++) breaks[start + i] = itemBreaks[i]!
+      const itemText = items[k]!.text
+      if (itemText !== undefined) {
+        const itemBreaks = getWebKitLineBreaks(itemText, preserve, keepAll, language)
+        for (let i = 1; i <= itemText.length; i++) breaks[start + i] = itemBreaks[i]!
+      }
     }
     if (previous >= 0 && !atomic[k] && !atomic[previous]) {
       const last = source.charCodeAt(start - 1)
       const collapses = !preserve && ((first !== 0x0D && isCollapsibleSpaceCode(first)) || (last !== 0x0D && isCollapsibleSpaceCode(last)))
-      if (collapses || getWebKitBreakBetweenItems(items[previous]!.text!, items[k]!.text!, keepAll, language)) breaks[start] = breaks[start]! | BREAK
+      const prevText = items[previous]!.text
+      const currText = items[k]!.text
+      if ((collapses || (prevText !== undefined && currText !== undefined && getWebKitBreakBetweenItems(prevText, currText, keepAll, language))) &&
+        Number.isSafeInteger(start) && 0 <= start && start < breaks.length) {
+        breaks[start] = breaks[start]! | BREAK
+      }
     }
     previous = k
   }
