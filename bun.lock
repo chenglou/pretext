@@ -5,6 +5,7 @@
     "": {
       "name": "pretext",
       "devDependencies": {
+        "@cristianoc/tscert": "^1.1.0",
         "@types/bun": "latest",
         "knip": "^6.14.2",
         "marked": "^17.0.5",
@@ -15,6 +16,12 @@
     },
   },
   "packages": {
+    "@cristianoc/tscert": ["@cristianoc/tscert@1.1.0", "", { "dependencies": { "typescript": "7.0.2" }, "optionalDependencies": { "@cristianoc/tscert-darwin-arm64": "1.1.0", "@cristianoc/tscert-linux-x64": "1.1.0" }, "bin": { "tscert": "dev/tscert-cli.mjs", "tscert-paper": "dev/paper-rules.mjs" } }, "sha512-Phkfr4WmHmm9FKUWcv3YpMnRw+7Dcth+nhg9b4WcL9QC01olsolzS9se+C0DVsn/Gfc/ymhcJ2chplVYylRAKQ=="],
+
+    "@cristianoc/tscert-darwin-arm64": ["@cristianoc/tscert-darwin-arm64@1.1.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-Q7lcVxhjT84xfOjBVdJi1pJaHciCGivsWNClOzTeh6rCVM//31eYKfw5TFH3FJDOwkl5fliPlcKD4dPsA2DPig=="],
+
+    "@cristianoc/tscert-linux-x64": ["@cristianoc/tscert-linux-x64@1.1.0", "", { "os": "linux", "cpu": "x64" }, "sha512-/FrHWN9QcbIP9U6igLDLu3gtygVRkcTekHiEVNRyZAQwCxe48AcoBrJpPmVEGd7EEWMBa4gxdZGJHOIRboCWMg=="],
+
     "@emnapi/core": ["@emnapi/core@1.10.0", "", { "dependencies": { "@emnapi/wasi-threads": "1.2.1", "tslib": "^2.4.0" } }, "sha512-yq6OkJ4p82CAfPl0u9mQebQHKPJkY7WrIuk205cTYnYe+k2Z8YBh11FrbRG/H6ihirqcacOgl2BIO8oyMQLeXw=="],
 
     "@emnapi/runtime": ["@emnapi/runtime@1.10.0", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-ewvYlk86xUoGI0zQRNq/mC+16R1QeDlKQy21Ki3oSYXNgLb45GV1P6A0M+/s6nyCuNDqe5VpaY84BzXGwVbwFA=="],

@@ -112,3 +112,20 @@ Demos in `pages/demos/` follow ui.md. The model owns every value Pretext measure
 the text as painted, padding, borders, breakpoints); the painter writes them inline, and a border inside a model width is
 an inset box-shadow. Demos never correct what Pretext reports. An inner scroller gets `scrollbar-gutter: stable`
 (`RESEARCH.md`, Scrolling And Scrollbars). After a demo fix, check the sibling demos.
+
+### TScert verification
+
+The 12 library source modules (`src/checked.ts`, `src/graphemes.ts`, `src/line-text.ts`, `src/han-kerning.ts`,
+`src/analysis.ts`, `src/line-breaks.ts`, `src/gecko-line-breaks.ts`, `src/measurement.ts`, `src/prepare.ts`,
+`src/line-break.ts`, `src/layout.ts`, `src/rich-inline.ts`) carry TScert data invariants (`@invariant`),
+pre/postconditions (`@requires`, `@ensures`, `@callbackRequires`), and effect annotations (`Modifies`, `Effects`,
+`AtMost`, `Join`, `"@state"`).
+
+- **Running verification:** `bun run verify` runs `tscert --paper --batch` (from `@cristianoc/tscert` 1.1) across all 12
+  `src/` modules using `"types": ["@cristianoc/tscert/paper"]`. Read the package's agent guide
+  (`@cristianoc/tscert/agent-guide`) for CLI options and refactoring patterns.
+- **Centralized runtime guards:** Every `throw` in `src/` lives in `src/checked.ts` (`failRange`, `failError`,
+  `checkOrThrow`, `checkOrThrowError`). Each call site carries a category comment (`// boundary check (api|host):`,
+  `// domain guard (packed-table|regex|float):`, or `// invariant check (<tag>):`).
+- **Keeping proofs sound:** Fix real bounds or null bugs rather than hiding them with `any`, unchecked `as`/`!`, or
+  weakened signatures. Structural refactors added for verification carry `// REFACTOR (<tag>):` above the line.

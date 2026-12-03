@@ -38,26 +38,26 @@ const SEMICOLON = 8
 const OPEN_QUOTE = 9
 const CLOSE_QUOTE = 10
 
-// Sticky, to test a code unit where it sits in the text.
-const openPunctuationRe = /\p{Ps}/uy
-const closePunctuationRe = /\p{Pe}/uy
+// To test one code unit.
+const openPunctuationRe = /\p{Ps}/u
+const closePunctuationRe = /\p{Pe}/u
 
 // Character::MaybeHanKerningOpenOrCloseFast (character.h:138-141): every fullwidth opening
 // and closing mark and every quote is in these ranges.
 const maybeHanKerningRe = /[\u2018-\u301F\uFF08-\uFF60]/
 
-function maybeHanKerns(c: number): boolean {
+function maybeHanKerns(c: number): Effects<{}, boolean> {
   return (c >= 0x2018 && c <= 0x301F) || (c >= 0xFF08 && c <= 0xFF60)
 }
 
-export function textMayHanKern(text: string): boolean {
+export function textMayHanKern(text: string): Effects<{}, boolean> {
   return maybeHanKerningRe.test(text)
 }
 
 // HanKerningCharType (character_property_data_generator.cc:143-167, han_kerning_char_type.h:17-44)
 // of the code unit at `index`: the listed quotes, dots, colon, semicolon and middles, then Ps and Pe,
 // fullwidth when in the CJK Symbols block or East_Asian_Width F.
-function getStaticCharType(text: string, index: number): number {
+function getStaticCharType(text: string, index: number): Effects<{ "@state": "any" }, number> {
   const c = text.charCodeAt(index)
   switch (c) {
     case 0x2018: case 0x201C: return OPEN_QUOTE
@@ -69,9 +69,9 @@ function getStaticCharType(text: string, index: number): number {
     default: {
       if (c < 0x28 || !hasProperty(c, PUNCTUATION)) return OTHER
       const wide = (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF01 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6)
-      openPunctuationRe.lastIndex = closePunctuationRe.lastIndex = index
-      if (openPunctuationRe.test(text)) return wide ? OPEN : OPEN_NARROW
-      if (closePunctuationRe.test(text)) return wide ? CLOSE : CLOSE_NARROW
+      const unit = text.charAt(index)
+      if (openPunctuationRe.test(unit)) return wide ? OPEN : OPEN_NARROW
+      if (closePunctuationRe.test(unit)) return wide ? CLOSE : CLOSE_NARROW
       return OTHER
     }
   }
@@ -91,7 +91,7 @@ export type HanKerningFontData = {
 // centered. Canvas shapes a CJK symbol next to 中 as Han, so its right edge comes from `中c`
 // and its left edge from `c中`, where 中's ink covers neither. Curly quotes and U+FF1B are
 // words of their own in Canvas (NextWordEndIndex) and are measured alone.
-function getTypeFromBounds(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, c: number, hanWidth: number): { advance: number; type: number } {
+function getTypeFromBounds(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, c: number, hanWidth: number): Effects<{}, { advance: number; type: number }> {
   const s = String.fromCharCode(c)
   let advance: number
   let left: number
@@ -112,7 +112,7 @@ function getTypeFromBounds(ctx: CanvasRenderingContext2D | OffscreenCanvasRender
   return { advance, type }
 }
 
-function getTrim(data: HanKerningFontData, c: number, measurement: FontMeasurement): number {
+function getTrim(data: HanKerningFontData, c: number, measurement: FontMeasurement): Effects<{ fields: "any" }, number> {
   let trim = data.trims.get(c)
   if (trim === undefined) {
     const one = String.fromCharCode(c)
@@ -122,8 +122,19 @@ function getTrim(data: HanKerningFontData, c: number, measurement: FontMeasureme
   return trim
 }
 
+// A group has one type only when its glyphs share the advance and the type (han_kerning.cc:88-135).
+/** @requires safeInteger(from) && safeInteger(to) && 0 <= from && from < to && to <= glyphs.length */
+function glyphGroup(glyphs: Dense<{ advance: number; type: number }[]>, from: number, to: number): Effects<{}, number> {
+  const first = glyphs[from]!
+  for (let i = from + 1; i < to; i++) {
+    const g = glyphs[i]!
+    if (g.advance !== first.advance || g.type !== first.type) return OTHER
+  }
+  return first.type
+}
+
 // HanKerning::FontData (han_kerning.cc:400-535); null where the font that draws 「 has no halt.
-function getFontData(measurement: FontMeasurement): HanKerningFontData | null {
+function getFontData(measurement: FontMeasurement): Effects<{ fields: "any" }, HanKerningFontData | null> {
   if (measurement.hanKerning !== undefined) return measurement.hanKerning
   const data: HanKerningFontData = { typeForDot: OTHER, typeForColon: OTHER, typeForSemicolon: OTHER, quoteFullwidth: false, trims: new Map() }
   if (getTrim(data, 0x300C, measurement) <= 1e-3) {
@@ -132,24 +143,28 @@ function getFontData(measurement: FontMeasurement): HanKerningFontData | null {
   }
   const hanWidth = getSegmentMetrics('\u4E2D', measurement).width
   const ctx = getContext(measurement)
-  const glyphs = [0x3001, 0x3002, 0xFF0C, 0xFF0E, 0xFF1A, 0xFF1B, 0x201C, 0x2018, 0x201D, 0x2019].map(c => getTypeFromBounds(ctx, c, hanWidth))
-  // A group has one type only when its glyphs share the advance and the type (han_kerning.cc:88-135).
-  const group = (from: number, to: number): number => {
-    for (let i = from + 1; i < to; i++) {
-      if (glyphs[i]!.advance !== glyphs[from]!.advance || glyphs[i]!.type !== glyphs[from]!.type) return OTHER
-    }
-    return glyphs[from]!.type
-  }
-  data.typeForDot = group(0, 4)
+  const glyphs: Dense<{ advance: number; type: number }[]> = [
+    getTypeFromBounds(ctx, 0x3001, hanWidth),
+    getTypeFromBounds(ctx, 0x3002, hanWidth),
+    getTypeFromBounds(ctx, 0xFF0C, hanWidth),
+    getTypeFromBounds(ctx, 0xFF0E, hanWidth),
+    getTypeFromBounds(ctx, 0xFF1A, hanWidth),
+    getTypeFromBounds(ctx, 0xFF1B, hanWidth),
+    getTypeFromBounds(ctx, 0x201C, hanWidth),
+    getTypeFromBounds(ctx, 0x2018, hanWidth),
+    getTypeFromBounds(ctx, 0x201D, hanWidth),
+    getTypeFromBounds(ctx, 0x2019, hanWidth),
+  ]
+  data.typeForDot = glyphGroup(glyphs, 0, 4)
   data.typeForColon = glyphs[4]!.type
   data.typeForSemicolon = glyphs[5]!.type
-  data.quoteFullwidth = group(6, 8) === OPEN && group(8, 10) === CLOSE
+  data.quoteFullwidth = glyphGroup(glyphs, 6, 8) === OPEN && glyphGroup(glyphs, 8, 10) === CLOSE
   measurement.hanKerning = data
   return data
 }
 
 // HanKerning::GetCharType (han_kerning.cc:142-168).
-function getCharType(data: HanKerningFontData, text: string, index: number): number {
+function getCharType(data: HanKerningFontData, text: string, index: number): Effects<{ "@state": "any" }, number> {
   const type = getStaticCharType(text, index)
   switch (type) {
     case DOT: return data.typeForDot
@@ -163,7 +178,7 @@ function getCharType(data: HanKerningFontData, text: string, index: number): num
 
 // HanKerning::ShouldKern and ShouldKernLast (han_kerning.h:164-174): the halted character of
 // the pair (earlier, later), 1 for the later, -1 for the earlier, 0 for neither.
-function haltedSide(earlier: number, later: number): number {
+function haltedSide(earlier: number, later: number): Effects<{}, number> {
   if (later === OPEN && (earlier === OPEN || earlier === MIDDLE || earlier === CLOSE || earlier === OPEN_NARROW)) return 1
   if (earlier === CLOSE && (later === CLOSE || later === MIDDLE || later === CLOSE_NARROW)) return -1
   return 0
@@ -173,7 +188,7 @@ function haltedSide(earlier: number, later: number): number {
 // HanKerning types. Canvas starts a word where exactly one of two such characters is a CJK
 // symbol (NextWordEndIndex, plain_text_node.cc:93-155): curly quotes, U+00B7, U+2027, U+FF1B
 // and the narrow brackets aren't.
-function isCanvasCjkSymbol(c: number): boolean {
+function isCanvasCjkSymbol(c: number): Effects<{}, boolean> {
   return (c >= 0x3000 && c <= 0x30FF) || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF00 && c <= 0xFFEF && c !== 0xFF1B)
 }
 
@@ -181,15 +196,15 @@ export type HanKerningTrims = {
   // Per segment, the halts the page gives its characters that its Canvas width keeps: of its
   // first character after the text before it, of its last before the text after it, and of
   // pairs inside it that Canvas shapes as two words. Null without any.
-  widthTrims: number[] | null
+  widthTrims: Dense<number[]> | null
   // Per segment, the halt of its first character after the character before it, which a line
   // start adds back. Null without any.
-  lineStartExtras: number[] | null
+  lineStartExtras: Dense<number[]> | null
   // Per segment, the halt of its last character where the line ends after it. Null without any.
-  lineEndTrims: number[] | null
+  lineEndTrims: Dense<number[]> | null
   // Per segment, that halt where the scan gives no break after it, which only a line that
   // Blink retries between graphemes takes. Null without any.
-  overflowLineEndTrims: number[] | null
+  overflowLineEndTrims: Dense<number[]> | null
 }
 
 // The trims of an analysis' text segments, read from the characters before and after each. For a
@@ -198,16 +213,35 @@ export type HanKerningTrims = {
 // paragraph's text, whatever items they are in, and types both by the font of the run it shapes
 // (HanKerning::AppendFontFeatures, han_kerning.cc:242-243, 266-273, 288-294, 314-319), so a pair
 // of marks an item start splits halts as in one text, each mark by its own item's font.
-export function getHanKerningTrims(measurement: FontMeasurement, analysis: TextAnalysis, from: number, to: number): HanKerningTrims {
-  const out: HanKerningTrims = { widthTrims: null, lineStartExtras: null, lineEndTrims: null, overflowLineEndTrims: null }
+/** @requires safeInteger(idx) && 0 <= idx && idx < trims.length */
+// REFACTOR (effect-framing): top-level helper because a nested closure capturing the trim array fails the verifier's stated Effects check
+function addWidthTrim(trims: Dense<number[]>, idx: number, trim: number): Effects<{ "trims[#]": "any" }, void> {
+  trims[idx] = trims[idx]! + trim
+}
+
+/** @requires safeInteger(from) && safeInteger(to) && 0 <= from && from <= to && to <= analysis.flags.length
+ *  @ensures result.widthTrims === null || result.widthTrims.length <= to - from
+ *  @ensures result.lineStartExtras === null || to - from <= result.lineStartExtras.length
+ *  @ensures result.lineEndTrims === null || to - from <= result.lineEndTrims.length
+ *  @ensures result.overflowLineEndTrims === null || to - from <= result.overflowLineEndTrims.length */
+export function getHanKerningTrims(measurement: FontMeasurement, analysis: TextAnalysis, from: number, to: number): Effects<{ fields: "any"; "@state": "any" }, HanKerningTrims> {
+  // REFACTOR (effect-framing): four locals instead of an out object because fields: "any" calls clobber out.* length invariants and out.widthTrims loses fresh-local provenance for the verifier's stated Effects check
+  let widthTrims: Dense<number[]> | null = null
+  let lineStartExtras: Dense<number[]> | null = null
+  let lineEndTrims: Dense<number[]> | null = null
+  let overflowLineEndTrims: Dense<number[]> | null = null
   const data = getFontData(measurement)
-  if (data === null) return out
+  if (data === null) return { widthTrims, lineStartExtras, lineEndTrims, overflowLineEndTrims }
   const { flags, starts, normalized } = analysis
   const count = flags.length
-  const addWidthTrim = (i: number, trim: number): void => {
-    out.widthTrims ??= zeros(to - from)
-    out.widthTrims[i - from] = out.widthTrims[i - from]! + trim
-  }
+  /** @invariant safeInteger(from) && safeInteger(to) && safeInteger(i) && safeInteger(count) && 0 <= from && from <= i && i <= to && to <= count && count === flags.length && starts.length === count
+   *  @invariant widthTrims === null || widthTrims.length === to - from
+   *  @invariant lineStartExtras === null || to - from <= lineStartExtras.length
+   *  @invariant lineEndTrims === null || to - from <= lineEndTrims.length
+   *  @invariant overflowLineEndTrims === null || to - from <= overflowLineEndTrims.length
+   *  @invariant widthTrims === null || lineStartExtras === null || widthTrims !== lineStartExtras
+   *  @invariant widthTrims === null || lineEndTrims === null || widthTrims !== lineEndTrims
+   *  @invariant widthTrims === null || overflowLineEndTrims === null || widthTrims !== overflowLineEndTrims */
   for (let i = from; i < to; i++) {
     if ((flags[i]! & KIND_BITS) !== TEXT) continue
     const start = starts[i]!
@@ -215,23 +249,36 @@ export function getHanKerningTrims(measurement: FontMeasurement, analysis: TextA
     const first = normalized.charCodeAt(start)
     if (i > 0 && maybeHanKerns(first) && haltedSide(getCharType(data, normalized, start - 1), getCharType(data, normalized, start)) === 1) {
       const trim = getTrim(data, first, measurement)
-      out.lineStartExtras ??= zeros(to - from)
-      out.lineStartExtras[i - from] = trim
-      addWidthTrim(i, trim)
+      lineStartExtras ??= zeros(to - from)
+      lineStartExtras[i - from] = trim
+      widthTrims ??= zeros(to - from)
+      addWidthTrim(widthTrims, i - from, trim)
     }
+    /** @invariant safeInteger(from) && safeInteger(to) && safeInteger(i) && safeInteger(count) && 0 <= from && from <= i && i < to && to <= count && count === flags.length && starts.length === count
+     *  @invariant widthTrims === null || widthTrims.length === to - from
+     *  @invariant lineStartExtras === null || to - from <= lineStartExtras.length
+     *  @invariant lineEndTrims === null || to - from <= lineEndTrims.length
+     *  @invariant overflowLineEndTrims === null || to - from <= overflowLineEndTrims.length
+     *  @invariant widthTrims === null || lineStartExtras === null || widthTrims !== lineStartExtras
+     *  @invariant widthTrims === null || lineEndTrims === null || widthTrims !== lineEndTrims
+     *  @invariant widthTrims === null || overflowLineEndTrims === null || widthTrims !== overflowLineEndTrims */
     for (let k = start + 1; k < end; k++) {
       const earlier = normalized.charCodeAt(k - 1)
       const later = normalized.charCodeAt(k)
       if (!(maybeHanKerns(earlier) || maybeHanKerns(later)) || isCanvasCjkSymbol(earlier) === isCanvasCjkSymbol(later)) continue
       const side = haltedSide(getCharType(data, normalized, k - 1), getCharType(data, normalized, k))
-      if (side !== 0) addWidthTrim(i, getTrim(data, side === 1 ? later : earlier, measurement))
+      if (side !== 0) {
+        widthTrims ??= zeros(to - from)
+        addWidthTrim(widthTrims, i - from, getTrim(data, side === 1 ? later : earlier, measurement))
+      }
     }
     const last = normalized.charCodeAt(end - 1)
     if (!maybeHanKerns(last)) continue
     // The text after it halts a closing mark wherever the line ends.
     const atEnd = i + 1 === count
     if (!atEnd && haltedSide(getCharType(data, normalized, end - 1), getCharType(data, normalized, end)) === -1) {
-      addWidthTrim(i, getTrim(data, last, measurement))
+      widthTrims ??= zeros(to - from)
+      addWidthTrim(widthTrims, i - from, getTrim(data, last, measurement))
       continue
     }
     // Character::MaybeHanKerningClose (character.h:131-133, character.cc:130-135). Blink then
@@ -241,12 +288,12 @@ export function getHanKerningTrims(measurement: FontMeasurement, analysis: TextA
     if ((lastType !== CLOSE && lastType !== CLOSE_QUOTE) || getCharType(data, normalized, end - 1) !== CLOSE) continue
     // A break directly after the segment: text after a break, or the end of the text.
     if (atEnd || ((flags[i + 1]! & KIND_BITS) === TEXT && (flags[i + 1]! & UNBROKEN) === 0)) {
-      out.lineEndTrims ??= zeros(to - from)
-      out.lineEndTrims[i - from] = getTrim(data, last, measurement)
+      lineEndTrims ??= zeros(to - from)
+      lineEndTrims[i - from] = getTrim(data, last, measurement)
     } else {
-      out.overflowLineEndTrims ??= zeros(to - from)
-      out.overflowLineEndTrims[i - from] = getTrim(data, last, measurement)
+      overflowLineEndTrims ??= zeros(to - from)
+      overflowLineEndTrims[i - from] = getTrim(data, last, measurement)
     }
   }
-  return out
+  return { widthTrims, lineStartExtras, lineEndTrims, overflowLineEndTrims }
 }

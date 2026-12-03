@@ -5,7 +5,7 @@
     "module": "Preserve",
     "moduleDetection": "force",
     "allowJs": true,
-    "types": ["bun", "node"],
+    "types": ["bun", "node", "@cristianoc/tscert/paper"],
 
     "moduleResolution": "bundler",
     "allowImportingTsExtensions": true,

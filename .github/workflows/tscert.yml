@@ -1,0 +1,53 @@
+name: TScert Verification
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tscert-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - name: Typecheck, lint, knip, and table checks
+        run: bun run check
+      - name: Unit tests
+        run: bun test --parallel
+      - name: Package smoke test
+        run: bun run package-smoke-test
+
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "26.13.0"
+      - name: Cache TScert stage and paper stores
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/tscert/stages
+            ~/.cache/tscert/paper-interfaces
+            ~/.cache/tscert/paper-verdicts
+          key: tscert-v1-${{ runner.os }}-${{ hashFiles('package.json', 'src/**/*.ts') }}
+          restore-keys: |
+            tscert-v1-${{ runner.os }}-
+      - name: Verify src/ with TScert (paper-rules mode)
+        env:
+          TSCERT_STEP_LIMIT: "180"
+        run: bun run verify

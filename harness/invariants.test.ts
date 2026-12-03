@@ -91,11 +91,11 @@ const PLANTS: ReadonlyArray<readonly [string, Profile, string, string, ReadonlyA
   ['a rich fragment that ends its item at segment Infinity would name no place in the item\'s text', 'unknown', 'rich-infinite-end', 'rich-inline.ts',
     [[/end: \{ segmentIndex: to - first, graphemeIndex: 0 \}/, 'end: { segmentIndex: to === itemSegments[itemIndex + 1] ? Infinity : to - first, graphemeIndex: 0 }']], 'agreement'],
   ['a visitor that edits the range walkLineRanges gives it would change the lines after it', 'unknown', 'walk-resumes-from-visited', 'layout.ts',
-    [[/return walkPreparedLinesRaw\(\n\s*getInternalPrepared\(prepared\),\n\s*normalizeMaxWidth\(maxWidth\),\n\s*\(width, startSegmentIndex, startGraphemeIndex, endSegmentIndex, endGraphemeIndex\) => \{\n\s*onLine\(createLayoutLineRange\([\s\S]*?\n\s*\)\)\n\s*\},\n\s*\)/,
+    [[/return walkPreparedLinesRaw<E>\([^\n]*\n\s*getInternalPrepared\(prepared\),\n\s*normalizeMaxWidth\(maxWidth\),\n\s*\(width, startSegmentIndex, startGraphemeIndex, endSegmentIndex, endGraphemeIndex\) => \{\n\s*onLine\(createLayoutLineRange\([\s\S]*?\n\s*\)\)\n\s*\},\n\s*\)/,
       'let count = 0\n  for (let range = layoutNextLineRange(prepared, maxWidth); range !== null; range = layoutNextLineRange(prepared, maxWidth, range.end)) {\n    onLine(range)\n    count++\n  }\n  return count']], 'visitors'],
   ['a list keeping the ranges walkLineRanges visits would find one object, the last line, in every slot', 'unknown', 'walk-reuses-range', 'layout.ts',
     [[/onLine\(createLayoutLineRange\(([\s\S]*?)\n(\s*)\)\)/, 'onLine(Object.assign(walkedRange, createLayoutLineRange($1\n$2)))'],
-      [/(export function walkLineRanges\([\s\S]*?\): number \{\n)/, '$1  const walkedRange = { width: 0, start: { segmentIndex: 0, graphemeIndex: 0 }, end: { segmentIndex: 0, graphemeIndex: 0 } }\n']], 'agreement'],
+      [/(export function walkLineRanges<[\s\S]*?\): number \{\n)/, '$1  const walkedRange = { width: 0, start: { segmentIndex: 0, graphemeIndex: 0 }, end: { segmentIndex: 0, graphemeIndex: 0 } }\n']], 'agreement'],
   ['a painter reading a field only layoutNextLine returns would get nothing from layoutWithLines', 'unknown', 'extra-line-field', 'layout.ts',
     [[/return \{ text, width, start: lineStart, end \}/, 'return { text, width, start: lineStart, end, hyphenated: false }']], 'line objects'],
   // A word is fit one way under a letter spacing and another without (measureAnalysis in src/prepare.ts), and in the
@@ -103,8 +103,8 @@ const PLANTS: ReadonlyArray<readonly [string, Profile, string, string, ReadonlyA
   // profiles measure letter-spaced text apart and the WebKit profile fits every word one way, so neither next plant
   // shows there.
   ['a held handle would move when the same text is prepared again with other letter spacing', 'unknown', 'fit-in-place', 'measurement.ts',
-    [[/return metrics\.fit = \{ mode, advances, lineStartExtras \}/,
-      'if (metrics.fit !== null && metrics.fit.advances !== null && metrics.fit.advances.length === advances.length) {\n    for (let i = 0; i < advances.length; i++) metrics.fit.advances[i] = advances[i]!\n    return Object.assign(metrics.fit, { mode, lineStartExtras })\n  }\n  return metrics.fit = { mode, advances, lineStartExtras }']], 'held handles'],
+    [[/if \(metrics\.extraSpacings === null \|\| metrics\.extraSpacings\.length <= count\) \{\n\s*const fit: SegmentFit = \{ mode, advances, lineStartExtras \}\n\s*metrics\.fit = fit\n\s*return fit\n\s*\}/,
+      'if (metrics.extraSpacings === null || metrics.extraSpacings.length <= count) {\n    if (metrics.fit !== null && metrics.fit.advances !== null && metrics.fit.advances.length === advances.length) {\n      for (let i = 0; i < advances.length; i++) metrics.fit.advances[i] = advances[i]!\n      return Object.assign(metrics.fit, { mode, lineStartExtras })\n    }\n    const fit: SegmentFit = { mode, advances, lineStartExtras }\n    metrics.fit = fit\n    return fit\n  }']], 'held handles'],
   ['a chip would be sized with its padding twice', 'unknown', 'extra-width-twice', 'rich-inline.ts',
     [[/width \+= item\.extraWidth \?\? 0/, 'width += 2 * (item.extraWidth ?? 0)']], 'rich lines'],
   // A box is the only item of one segment whose sourceEnd is 0, which is how the next plant finds it.
@@ -117,7 +117,7 @@ const PLANTS: ReadonlyArray<readonly [string, Profile, string, string, ReadonlyA
   ['a long word would measure every prefix, so preparing it grows with the square of its length', 'webkit', 'prefixes-uncapped', 'measurement.ts',
     [[/const prefixes = mode === 'segment-prefixes' && count <= MAX_PREFIX_FIT_GRAPHEMES/, 'const prefixes = mode === \'segment-prefixes\'']], 'growth'],
   ['a message shown with and without letter spacing would take the first one\'s cuts inside a word at the second', 'unknown', 'fit-ignores-mode', 'measurement.ts',
-    [[/if \(metrics\.fit !== null && metrics\.fit\.mode === mode\) return metrics\.fit/, 'if (metrics.fit !== null) return metrics.fit']], 'held handles'],
+    [[/if \(cached !== null && cached\.mode === mode\) \{/, 'if (cached !== null) {']], 'held handles'],
   ['a list streaming lines until layoutNextLineRange ends would never stop', 'unknown', 'stream-never-ends', 'layout.ts',
     [[/return width === null \? null : \{ width, start: lineStart, end \}/, 'return width === null ? { width: 0, start: { ...start }, end: { ...start } } : { width, start: lineStart, end }']], 'walkers end'],
 ]

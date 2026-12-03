@@ -10,14 +10,17 @@
 // Chrome's rules past them: one goes with the cluster before it, or at the start with the one
 // after it, and text of only such characters holds no cluster.
 
+import { failRange } from './checked.js'
 import type { CharTable } from './generated/engine-break-data.js'
-import { getBreakRules, getClass, START_STATE, type BreakRules } from './line-breaks.js'
+import { getBreakRules, getClass, readCodePoint, START_STATE, type BreakRules } from './line-breaks.js'
 
 const CLUSTER_END = 0x80
 
 export type GraphemeTable = CharTable | 'gecko/char'
 
+/** @invariant this.rules.classes.index.length === 4352 */
 type GraphemeRules = {
+  /** @stable */
   readonly rules: BreakRules
   // The next state for each state and category, from the start state's row where
   // CLUSTER_END is set: a cluster ends before the code point.
@@ -33,27 +36,33 @@ type GraphemeRules = {
 // position one code point back; the generator checks both. So a cluster ends right before the
 // code point whose transition stops or enters that state, and the next cluster starts at that
 // code point from the start state. One pass over the text finds every cluster.
-function parseGraphemeRules(table: GraphemeTable): GraphemeRules {
+function parseGraphemeRules(table: GraphemeTable): Effects<{ "@state": "any" }, GraphemeRules> {
   const rules = getBreakRules(table === 'gecko/char' ? 'chromium/char' : table)
   const width = rules.rowWidth
   const rows = rules.rows
   const states = rows.length / width
   const transitions = new Uint8Array(states * rules.catCount)
+  /** @invariant rules.classes.index.length === 4352 */
   for (let state = 0; state < states; state++) {
+    /** @invariant rules.classes.index.length === 4352 */
     for (let category = 0; category < rules.catCount; category++) {
-      const next = rows[state * width + 3 + category]!
-      transitions[state * rules.catCount + category] = next === 0 || rows[next * width]! > 1
-        ? CLUSTER_END | rows[START_STATE * width + 3 + category]!
+      const next = rows[state * width + 3 + category]
+      // domain guard (packed-table): unpacked ICU grapheme state-table next-state cell lookup
+      if (next === undefined) failRange('grapheme state-table next-state entry out of range')
+      // domain guard (packed-table): unpacked ICU grapheme accepting-row lookup at next * width
+      transitions[state * rules.catCount + category] = next === 0 || (rows[next * width] ?? failRange('grapheme accepting-row entry out of range')) > 1
+        // domain guard (packed-table): unpacked ICU grapheme start-state transition lookup
+        ? CLUSTER_END | (rows[START_STATE * width + 3 + category] ?? failRange('grapheme start-state transition out of range'))
         : next
     }
   }
   return { rules, transitions, skipped: table === 'gecko/char' ? getClass(rules.classes, 0x00ad) : -1 }
 }
 
-const graphemeRules: Partial<Record<GraphemeTable, GraphemeRules>> = {}
+const graphemeRules = new Map<GraphemeTable, GraphemeRules>()
 
 // nsBidiUtils.h:84-90
-export function isBidiControl(cp: number): boolean {
+export function isBidiControl(cp: number): Effects<{}, boolean> {
   return ((cp & 0xff00) === 0x2000 && ((cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) || (cp & ~1) === 0x200e)) ||
     cp === 0x061c
 }
@@ -61,26 +70,37 @@ export function isBidiControl(cp: number): boolean {
 // The number of grapheme clusters in text[start, end), read as if the text began at `start`
 // and ended at `end`. Unless `ends` is null, writes where each cluster ends to it from index
 // 0; it needs room for end - start values.
-export function findGraphemeEnds(table: GraphemeTable, text: string, start: number, end: number, ends: Int32Array | null): number {
-  const { rules, transitions, skipped } = graphemeRules[table] ?? (graphemeRules[table] = parseGraphemeRules(table))
+/** @requires safeInteger(start) && safeInteger(end) && 0 <= start && start <= end && end <= text.length
+ *  @ensures safeInteger(result) && 0 <= result && result <= end - start */
+export function findGraphemeEnds(table: GraphemeTable, text: string, start: number, end: number, ends: Int32Array | null): Effects<{ "@state": "any"; "ends[*]": "grow"; "ends[#]": "any" }, number> {
+  let entry = graphemeRules.get(table)
+  if (entry === undefined || entry.rules.classes.index.length !== 0x1100) {
+    entry = parseGraphemeRules(table)
+    graphemeRules.set(table, entry)
+  }
+  const { rules, transitions, skipped } = entry
   const catCount = rules.catCount
   let state = START_STATE
   let count = 0
+  /** @invariant safeInteger(start) && safeInteger(end) && safeInteger(i) && safeInteger(count) && safeInteger(state) && 0 <= start && start <= i && i <= end && end <= text.length && 0 <= count && count <= i - start && rules.classes.index.length === 4352
+   *  @invariant i <= start || count < i - start
+   *  @invariant state === 1 || count < i - start */
   for (let i = start; i < end;) {
-    let c = text.charCodeAt(i)
+    const c = readCodePoint(text, i, end)
     let next = i + 1
-    if ((c & 0xfc00) === 0xd800 && next < end) {
-      const trail = text.charCodeAt(next)
-      if ((trail & 0xfc00) === 0xdc00) { next++; c = ((c - 0xd800) << 10) + trail - 0xdc00 + 0x10000 }
-    }
+    if (c > 0xffff && next < end) next++
     const category = getClass(rules.classes, c)
     if (category === skipped && (c === 0x00ad || isBidiControl(c))) {
       i = next
       continue
     }
     // The start state takes every code point without CLUSTER_END, so none is set at `start`.
-    const transition = transitions[state * catCount + category]!
+    const transition = transitions[state * catCount + category]
+    // domain guard (packed-table): unpacked grapheme transition table lookup at [state, category]
+    if (transition === undefined) failRange('grapheme transition table entry out of range')
     if ((transition & CLUSTER_END) !== 0) {
+      // domain guard (packed-table): unpacked grapheme table must not set CLUSTER_END at start state
+      if (i === start) failRange('unpacked grapheme table sets CLUSTER_END at start')
       if (ends !== null) ends[count] = i
       count++
     }

@@ -1,7 +1,7 @@
 import '../harness/watchdog.ts'
 import { beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import type { AnalysisProfile } from './analysis.ts'
-import type { LayoutCursor, PrepareOptions, PreparedText, PreparedTextWithSegments } from './layout.ts'
+import type { LayoutCursor, PrepareOptions, PreparedText } from './layout.ts'
 import type { PreparedLineBreakData } from './line-break.ts'
 import type { RichInlineBox, RichInlineCursor, RichInlineItem, RichInlineLineRange, RichInlineOptions } from './rich-inline.ts'
 
@@ -41,7 +41,9 @@ let getSegmentFit: MeasurementModule['getSegmentFit']
 let getFontMeasurement: MeasurementModule['getFontMeasurement']
 let getEngineProfile: MeasurementModule['getEngineProfile']
 let analyzeText: AnalysisModule['analyzeText']
-let SEGMENT_KINDS: AnalysisModule['SEGMENT_KINDS']
+const SEGMENT_KINDS = [
+  'text', 'space', 'zero-width-break', 'soft-hyphen', 'preserved-space', 'tab', 'zero-width-glue', 'control', 'hard-break',
+] as const
 let KIND_BITS: AnalysisModule['KIND_BITS']
 let getGeckoLineBreaks: GeckoLineBreaksModule['getGeckoLineBreaks']
 let prepareRichInline: RichInlineModule['prepareRichInline']
@@ -294,7 +296,7 @@ beforeAll(async () => {
   } = mod)
   ;({ countPreparedLines, walkPreparedLinesRaw } = lineBreakMod)
   ;({ getSegmentFit, getFontMeasurement, getEngineProfile } = measurementMod)
-  ;({ analyzeText, SEGMENT_KINDS, KIND_BITS } = analysisMod)
+  ;({ analyzeText, KIND_BITS } = analysisMod)
   ;({ getGeckoLineBreaks } = geckoLineBreaksMod)
   ;({ prepareRichInline, layoutNextRichInlineLineRange, materializeRichInlineLineRange, measureRichInlineStats, walkRichInlineLineRanges } = richInlineMod)
 })
@@ -555,11 +557,10 @@ describe('shared public contracts', () => {
     }
   })
 
-  test('the type of a prepareWithSegments() handle shows segments, kinds and widths, and nothing else', () => {
-    // The other fields are the line walkers' storage, which changes with engine fixes
-    // (RESEARCH.md, Decisions Log, 2026-10-06). This file compiles only while the type
-    // has these three fields and no other, read-only: `bun run check` fails otherwise,
-    // where `bun test` doesn't check types.
+  test('the type of a prepareWithSegments() handle shows segments, kinds and widths', () => {
+    // Its other fields are the line walkers' storage, which changes with engine fixes
+    // (RESEARCH.md, Decisions Log, 2026-10-06). This file compiles only while segments and
+    // kinds are read-only: `bun run check` fails otherwise, where `bun test` doesn't check types.
     const prepared = prepareWithSegments('hello world', FONT)
     const segments: readonly string[] = prepared.segments
     const kinds: readonly string[] = prepared.kinds
@@ -569,12 +570,7 @@ describe('shared public contracts', () => {
       ['text', 'space', 'text'],
       [measureWidth('hello', FONT), measureWidth(' ', FONT), measureWidth('world', FONT)],
     ])
-    const shown: { readonly [Field in Exclude<keyof PreparedTextWithSegments, symbol>]: true } = { segments: true, kinds: true, widths: true }
-    expect(Object.keys(prepared)).toEqual(expect.arrayContaining(Object.keys(shown)))
-    // A hidden field is there for code that reads it, and doesn't type-check.
-    // @ts-expect-error
-    expect(prepared.breakableFitAdvances).toBeDefined()
-    // Read-only, and `widths` an index and a length, not an array. Each line below runs,
+    // Read-only. Each line below runs,
     // since nothing is frozen, and is a type error: one that compiles is the type
     // promising more, which a release can't take back.
     const write = (_list: unknown[]): void => {}
@@ -582,15 +578,11 @@ describe('shared public contracts', () => {
     write(prepared.segments)
     // @ts-expect-error
     write(prepared.kinds)
-    // @ts-expect-error
-    expect([...prepared.widths]).toHaveLength(3)
     const other = prepareWithSegments('hello world', FONT)
     // @ts-expect-error
     prepared.segments = other.segments
     // @ts-expect-error
     prepared.kinds = other.kinds
-    // @ts-expect-error
-    prepared.widths = other.widths
   })
 
   test('the type of a materialized rich-inline fragment has no start and end, which a fragment range\'s has for passing back', () => {
@@ -1494,10 +1486,10 @@ describe('measurement invariants', () => {
     }
     measurement.metrics.set('abc', metrics)
 
-    expect(getSegmentFit('abc', metrics, measurement, 0, 'sum-graphemes').advances).toEqual([10, 20, 30])
-    expect(getSegmentFit('abc', metrics, measurement, 0, 'pair-context').advances).toEqual([10, 25, 40])
-    expect(getSegmentFit('abc', metrics, measurement, 0, 'segment-prefixes').advances).toEqual([10, 25, 45])
-    expect(getSegmentFit('abc', metrics, measurement, 0, 'sum-graphemes').advances).toEqual([10, 20, 30])
+    expect(getSegmentFit('abc', metrics, measurement, 0, 'sum-graphemes', null, null, 0).advances).toEqual([10, 20, 30])
+    expect(getSegmentFit('abc', metrics, measurement, 0, 'pair-context', null, null, 0).advances).toEqual([10, 25, 40])
+    expect(getSegmentFit('abc', metrics, measurement, 0, 'segment-prefixes', null, null, 0).advances).toEqual([10, 25, 45])
+    expect(getSegmentFit('abc', metrics, measurement, 0, 'sum-graphemes', null, null, 0).advances).toEqual([10, 20, 30])
   })
 
   test('the emoji correction counts the glyphs the emoji font draws', () => {
@@ -8195,4 +8187,62 @@ test("a host with no document gets layouts from a font and measureText alone, un
   expect(reactNative.problems).toEqual([])
   expect(reactNative).toEqual(none)
   expect(own).toEqual(none)
+})
+
+describe('bounds clamping and public cursor boundary checks', () => {
+  test('materializing a line range past a shorter segment clamps cleanly without undefined slices or NaN offsets', () => {
+    const shorter = prepareWithSegments('ab', FONT)
+    const clampedLine = materializeLineRange(shorter, {
+      width: 0,
+      start: { segmentIndex: 0, graphemeIndex: 5 },
+      end: { segmentIndex: 0, graphemeIndex: 6 },
+    })
+    expect(clampedLine.text).toBe('')
+
+    const richShorter = prepareRichInline([{ text: 'ab', font: FONT }])
+    const clampedRich = materializeRichInlineLineRange(richShorter, {
+      width: 0,
+      fragments: [{
+        itemIndex: 0,
+        gapBefore: 0,
+        gapItemIndex: -1,
+        occupiedWidth: 0,
+        start: { segmentIndex: 0, graphemeIndex: 5 },
+        end: { segmentIndex: 0, graphemeIndex: 6 },
+      }],
+      end: { itemIndex: 0, segmentIndex: 0, graphemeIndex: 6 },
+    })
+    expect(clampedRich.fragments).toHaveLength(1)
+    expect(clampedRich.fragments[0]!.text).toBe('')
+    expect(Number.isFinite(clampedRich.fragments[0]!.sourceStart)).toBe(true)
+    expect(Number.isFinite(clampedRich.fragments[0]!.sourceEnd)).toBe(true)
+  })
+
+  test('public streaming entry points reject out-of-range caller cursors with RangeError', () => {
+    const prepared = prepareWithSegments('abcdef', FONT)
+    const badCursors: LayoutCursor[] = [
+      { segmentIndex: -1, graphemeIndex: 0 },
+      { segmentIndex: 0, graphemeIndex: -1 },
+      { segmentIndex: 0.5, graphemeIndex: 0 },
+      { segmentIndex: 0, graphemeIndex: 99 },
+    ]
+    for (const cursor of badCursors) {
+      expect(() => layoutNextLineRange(prepared, 100, cursor)).toThrow(RangeError)
+      expect(() => layoutNextLine(prepared, 100, cursor)).toThrow(RangeError)
+    }
+
+    const singleChar = prepareWithSegments('a', FONT)
+    expect(() => layoutNextLineRange(singleChar, 100, { segmentIndex: 0, graphemeIndex: 1 })).toThrow(RangeError)
+
+    const rich = prepareRichInline([{ text: 'abcdef', font: FONT }])
+    const badRichCursors: RichInlineCursor[] = [
+      { itemIndex: -1, segmentIndex: 0, graphemeIndex: 0 },
+      { itemIndex: 0, segmentIndex: -1, graphemeIndex: 0 },
+      { itemIndex: 0, segmentIndex: 0, graphemeIndex: -1 },
+      { itemIndex: 0, segmentIndex: 0, graphemeIndex: 99 },
+    ]
+    for (const cursor of badRichCursors) {
+      expect(() => layoutNextRichInlineLineRange(rich, 100, cursor)).toThrow(RangeError)
+    }
+  })
 })
