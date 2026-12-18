@@ -31,7 +31,19 @@ const { height, lineCount } = layout(prepared, 320, 20) // pure arithmetic. No D
 
 `prepare()` does the one-time work: normalize whitespace, segment the text at its break opportunities, measure the segments with canvas, and return an opaque handle. `layout()` is the cheap hot path after that: pure arithmetic over cached widths. Do not rerun `prepare()` for the same text, font and options; that'd defeat its precomputation. For example, on resize, only rerun `layout()`.
 
-To paint the text, give one element that `font`, the `line-height` and content `width` you passed to `layout()`, and `overflow-wrap: break-word`: the browser wraps it to the same lines. Text in several fonts or with padded pieces goes through the rich inline text API below, and is painted a line at a time.
+To paint the text, give one element the `font` you passed to `prepare()`, the `line-height` and content `width` you passed to `layout()`, and `overflow-wrap: break-word`. The browser usually wraps it to the same lines, but `lineCount` describes Pretext's layout. It neither guarantees an upper bound on the browser's line count nor tells you when wrapping differs. Text in several fonts or with padded pieces goes through the rich inline text API below, and is painted a line at a time.
+
+**Pagination.** If page breaks must match the browser, use `layout()` for initial placement. Before committing a page, have your app render every paragraph that affects the break in its actual context, with its final content width, wrapping styles and `height: auto`. Checking only known trouble spots can miss other mismatches. Batch DOM writes before reading heights because these reads can force synchronous layout.
+
+```ts
+// After inserting and styling the paragraph elements
+await document.fonts.ready
+const heights = paragraphElements.map(p => p.getBoundingClientRect().height)
+```
+
+Reserve each measured height (plus any margins) and recompute page breaks as needed. To test the fit of an unsplit paragraph with no margins, leave 50px on the page. If `layout()` returns 40px but the element measures 60px, it should move to the next page. If both measure 40px, it should stay.
+
+If you split a paragraph across pages, use DOM `Range.getClientRects()` measurements over the same rendered text to find where lines break. Equal heights alone don't tell you whether the lines break at the same characters.
 
 If you want textarea-like text where ordinary spaces, `\t` tabs, and `\n` hard breaks stay visible, pass `{ whiteSpace: 'pre-wrap' }` to `prepare()`:
 
